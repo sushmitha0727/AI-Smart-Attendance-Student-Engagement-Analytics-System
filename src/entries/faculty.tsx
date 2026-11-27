@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { AppProvider, useApp } from '../context/AppContext';
 import { FacultyLogin } from '../components/faculty/FacultyLogin';
 import { FacultyPortal } from '../components/faculty/FacultyPortal';
-import { Users, LogOut } from 'lucide-react';
+import { Users } from 'lucide-react';
 import '../index.css';
 
 const FacultyAppContent: React.FC = () => {
@@ -31,23 +31,23 @@ const FacultyAppContent: React.FC = () => {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col font-sans">
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col font-sans">
       {/* Faculty Navbar */}
-      <header className="bg-white border-b border-slate-200 px-4 sm:px-8 py-3.5 flex items-center justify-between sticky top-0 z-40 shadow-xs">
+      <header className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-8 py-3.5 flex items-center justify-between sticky top-0 z-40 shadow-xs">
         <div className="flex items-center gap-3">
           <div className="w-9 h-9 rounded-lg bg-blue-700 flex items-center justify-center text-white shadow-xs">
             <Users className="w-5 h-5" />
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <span className="font-bold text-[#162b78] text-[17px] font-[Verdana] tracking-tight italic">
+              <span className="font-bold text-[#162b78] dark:text-blue-400 text-[17px] font-[Verdana] tracking-tight italic">
                 Attendly AI
               </span>
-              <span className="px-2 py-0.5 text-[10px] uppercase font-semibold tracking-wider rounded bg-blue-50 text-blue-700 border border-blue-200">
+              <span className="px-2 py-0.5 text-[10px] uppercase font-semibold tracking-wider rounded bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
                 Faculty Portal
               </span>
             </div>
-            <p className="text-[11px] text-slate-500 hidden sm:block">
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 hidden sm:block">
               Course Instructor & Department Workspace
             </p>
           </div>
@@ -56,27 +56,17 @@ const FacultyAppContent: React.FC = () => {
         <div className="flex items-center gap-3">
           <a
             href="/"
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
             title="Return to Institutional Gateway"
           >
             <span>← Gateway</span>
           </a>
 
-          <div className="hidden sm:flex items-center gap-2 px-3 py-1 bg-slate-100 border border-slate-200 rounded-lg text-xs">
+          <div className="hidden sm:flex items-center gap-2 px-3 py-1 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs">
             <span className="w-2 h-2 rounded-full bg-blue-600" />
-            <span className="text-slate-700 font-medium">{currentUser.name}</span>
-            <span className="text-blue-700 font-bold uppercase text-[10px]">FACULTY</span>
+            <span className="text-slate-700 dark:text-slate-200 font-medium">{currentUser.name}</span>
+            <span className="text-blue-700 dark:text-blue-400 font-bold uppercase text-[10px]">FACULTY</span>
           </div>
-
-          <button
-            type="button"
-            onClick={logout}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
-            title="Sign Out of Faculty Portal"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            <span>Sign Out</span>
-          </button>
         </div>
       </header>
 
@@ -84,7 +74,7 @@ const FacultyAppContent: React.FC = () => {
         <FacultyPortal />
       </main>
 
-      <footer className="bg-white border-t border-slate-200 py-5 text-center text-xs text-slate-500 mt-auto">
+      <footer className="bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 py-5 text-center text-xs text-slate-500 dark:text-slate-400 mt-auto">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-2">
           <div>
             <span>Faculty Portal · Attendly AI</span>

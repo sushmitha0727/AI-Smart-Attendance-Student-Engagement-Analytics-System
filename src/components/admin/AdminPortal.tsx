@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import {
   Users,
@@ -22,7 +22,9 @@ import {
   Filter,
   Building2,
   Database,
+  User as UserIcon,
 } from 'lucide-react';
+import { SettingsView } from '../common/SettingsView';
 import { calculateAttendanceStats } from '../../utils/academicCalculations';
 import { IdProvisioningManager } from './IdProvisioningManager';
 import { AdminDataManagement } from './AdminDataManagement';
@@ -56,6 +58,7 @@ export const AdminPortal: React.FC = () => {
     addSubject,
     addSection,
     addProgram,
+    currentUser,
   } = useApp();
 
   const [showAddProgram, setShowAddProgram] = useState(false);
@@ -79,7 +82,21 @@ export const AdminPortal: React.FC = () => {
     | 'assessments'
     | 'reports'
     | 'audit_logs'
+    | 'settings'
   >('dashboard');
+
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
+    return localStorage.getItem('SMART_ATTENDANCE_V3_THEME') === 'dark';
+  });
+
+  useEffect(() => {
+    localStorage.setItem('SMART_ATTENDANCE_V3_THEME', isDarkMode ? 'dark' : 'light');
+    if (isDarkMode) {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+  }, [isDarkMode]);
 
   // Hierarchy add course modal
   const [showAddSubject, setShowAddSubject] = useState(false);
@@ -160,6 +177,7 @@ export const AdminPortal: React.FC = () => {
               { id: 'assessments', label: 'Assessments Overview', icon: BookOpen },
               { id: 'reports', label: 'Institutional Reports', icon: Download },
               { id: 'audit_logs', label: `Audit & Privacy Logs (${attendanceCorrectionLogs.length})`, icon: Shield },
+              { id: 'settings', label: 'Settings & Profile', icon: UserIcon },
             ].map(tab => {
               const Icon = tab.icon;
               const isActive = activeTab === tab.id;
@@ -1517,6 +1535,16 @@ export const AdminPortal: React.FC = () => {
               <p>• <strong>Data Retention Period:</strong> Attendance logs and participation entries are configured for a default retention period of {systemSettings.dataRetentionDays} days, after which records are archived in accordance with academic policy.</p>
             </div>
           </div>
+        </div>
+      )}
+
+      {activeTab === 'settings' && (
+        <div className="flex-1 bg-slate-50 dark:bg-slate-950 p-6 overflow-y-auto">
+          <SettingsView
+            currentUser={currentUser}
+            overallStats={overallStats}
+            photoUrl={currentUser.avatarUrl}
+          />
         </div>
       )}
         </div>

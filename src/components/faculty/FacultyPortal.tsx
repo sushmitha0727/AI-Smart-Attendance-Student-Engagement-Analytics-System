@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { QrCodeView } from '../common/QrCodeView';
 import { ParticipationTrendChart } from '../common/ParticipationTrendChart';
@@ -38,7 +38,9 @@ import {
   Eye,
   Check,
   BookOpen,
+  User as UserIcon,
 } from 'lucide-react';
+import { SettingsView } from '../common/SettingsView';
 import { AttendanceStatus } from '../../types';
 import {
   generateClassRosterCsv,
@@ -105,7 +107,21 @@ export const FacultyPortal: React.FC = () => {
     | 'interventions'
     | 'notices'
     | 'reports'
+    | 'settings'
   >('dashboard');
+
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
+    return localStorage.getItem('SMART_ATTENDANCE_V3_THEME') === 'dark';
+  });
+
+  useEffect(() => {
+    localStorage.setItem('SMART_ATTENDANCE_V3_THEME', isDarkMode ? 'dark' : 'light');
+    if (isDarkMode) {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+  }, [isDarkMode]);
 
   // Filter ONLY subjects & sections assigned to this faculty member!
   const myAssignments = useMemo(() => {
@@ -311,6 +327,7 @@ export const FacultyPortal: React.FC = () => {
               { id: 'alerts', label: `Alerts (${myAlerts.length})`, icon: AlertTriangle, alert: myAlerts.length > 0 },
               { id: 'interventions', label: 'Interventions', icon: HeartHandshake },
               { id: 'reports', label: 'Reports & Export', icon: Download },
+              { id: 'settings', label: 'Settings & Profile', icon: UserIcon },
             ].map(tab => {
               const Icon = tab.icon;
               const isActive = activeTab === tab.id;
@@ -3500,6 +3517,15 @@ export const FacultyPortal: React.FC = () => {
               </table>
             </div>
           </div>
+        </div>
+      )}
+
+      {activeTab === 'settings' && (
+        <div className="flex-1 bg-slate-50 dark:bg-slate-950 p-6 overflow-y-auto">
+          <SettingsView
+            currentUser={currentUser}
+            photoUrl={currentUser.avatarUrl}
+          />
         </div>
       )}
         </div>

@@ -85,6 +85,10 @@ interface AppContextType {
   setIsAuthenticated: (val: boolean) => void;
   login: (identifier: string, password: string, rememberMe?: boolean, requiredRole?: Role) => { success: boolean; message?: string };
   logout: () => void;
+  isDarkMode: boolean;
+  setIsDarkMode: (val: boolean) => void;
+  mobileNavOpen: boolean;
+  setMobileNavOpen: React.Dispatch<React.SetStateAction<boolean>>;
   
   // Firebase Status
   firebaseConnected: boolean;
@@ -272,6 +276,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
     return localStorage.getItem(STORAGE_PREFIX + 'isAuthenticated') === 'true';
   });
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
+    return localStorage.getItem(STORAGE_PREFIX + 'theme') === 'dark';
+  });
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_PREFIX + 'theme', isDarkMode ? 'dark' : 'light');
+    if (isDarkMode) {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+  }, [isDarkMode]);
+
+  const [mobileNavOpen, setMobileNavOpen] = useState<boolean>(false);
 
   const [academicYears, setAcademicYears] = useState<AcademicYear[]>(() => getInitialState('academicYears', SEED_ACADEMIC_YEARS));
   const [programs, setPrograms] = useState<Program[]>(() => getInitialPrograms());
@@ -1391,6 +1409,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         deleteUserAccount,
         updateUserProfilePhoto,
         resetToDefaults,
+        isDarkMode,
+        setIsDarkMode,
+        mobileNavOpen,
+        setMobileNavOpen,
       }}
     >
       {children}

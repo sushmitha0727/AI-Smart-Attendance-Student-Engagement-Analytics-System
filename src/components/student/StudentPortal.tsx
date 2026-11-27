@@ -37,8 +37,11 @@ import {
   Sparkles,
   ExternalLink,
   Filter,
+  User as UserIcon,
 } from 'lucide-react';
 import { ParticipationTrendChart } from '../common/ParticipationTrendChart';
+import { SettingsView } from '../common/SettingsView';
+import { StudentMobileDrawer, StudentNavItem } from './StudentMobileDrawer';
 import { uploadAssignmentFile, uploadProfileImage } from '../../services/storageService';
 import {
   loadFaceApiModels,
@@ -83,6 +86,11 @@ export const StudentPortal: React.FC = () => {
     updateUserProfilePhoto,
     dismissNotice,
     markNoticeRead,
+    isDarkMode,
+    setIsDarkMode,
+    mobileNavOpen,
+    setMobileNavOpen,
+    logout,
   } = useApp();
 
   const [activeTab, setActiveTab] = useState<
@@ -97,7 +105,10 @@ export const StudentPortal: React.FC = () => {
     | 'participation_marks'
     | 'notifications'
     | 'correction_request'
+    | 'settings'
   >('dashboard');
+
+  const [portalError, setPortalError] = useState<string | null>(null);
 
   // React State cache for student photo from Firestore (photoService)
   const [cachedPhotoDataUrl, setCachedPhotoDataUrl] = useState<string | null>(null);
@@ -436,7 +447,7 @@ export const StudentPortal: React.FC = () => {
       }, 2000);
     } catch (err: any) {
       console.error('Photo change request error:', err);
-      alert('Failed to submit photo change request.');
+      setPortalError('Failed to submit photo change request. Please try again.');
     }
   };
 
@@ -462,7 +473,7 @@ export const StudentPortal: React.FC = () => {
       }, 2000);
     } catch (err: any) {
       console.error('Attendance reference reset request error:', err);
-      alert('Failed to submit attendance reference reset request.');
+      setPortalError('Failed to submit attendance reference reset request.');
     }
   };
 
@@ -489,7 +500,7 @@ export const StudentPortal: React.FC = () => {
       }, 2000);
     } catch (err: any) {
       console.error('Teacher review request error:', err);
-      alert('Failed to submit review request.');
+      setPortalError('Failed to submit review request. Please try again.');
     }
   };
 
@@ -509,16 +520,24 @@ export const StudentPortal: React.FC = () => {
 
   const startFrontCamera = async () => {
     setCameraError(null);
+    stopCamera();
     try {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error('Camera access requires HTTPS or is not supported by your browser.');
       }
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
-      });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'user' }, width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false,
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      }
       mediaStreamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
+        await videoRef.current.play().catch(() => {});
       }
       await new Promise(r => setTimeout(r, 150));
       setCameraActive(true);
@@ -530,21 +549,29 @@ export const StudentPortal: React.FC = () => {
 
   const startBackCamera = async () => {
     setCameraError(null);
+    stopCamera();
     try {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error('Camera access requires HTTPS.');
       }
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' }, width: { ideal: 640 }, height: { ideal: 480 } },
-      });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false,
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      }
       mediaStreamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
+        await videoRef.current.play().catch(() => {});
       }
       setCameraActive(true);
     } catch (err: any) {
       console.error('Back camera error:', err);
-      setCameraError('Back camera unavailable. You can use active session quick-connect or manual token input.');
+      setCameraError('Back camera unavailable. You can use active session quick-connect below.');
     }
   };
 
@@ -772,64 +799,99 @@ const MEDIAN_LIMIT = 0.78;
       setMatchAnalysisState('no_match');
       setMatchAttemptsCount(c => c + 1);
     } finally {
+      if (videoRef.current) {
+        const video = videoRef.current;
+        const canvas = document.createElement('canvas');
+        canvas.width = video.videoWidth || 640;
+        canvas.height = video.videoHeight || 480;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          setLiveCaptureDataUrl(canvas.toDataURL('image/jpeg', 0.85));
+        }
+      }
       // Privacy and cleanup: stop camera tracks, clear canvases, drop references
       stopCamera();
     }
   };
 
+  const studentNavItems: StudentNavItem[] = [
+    { id: 'dashboard', label: 'Dashboard Overview', icon: Award },
+    { id: 'scan_attendance', label: 'Verify & Scan Attendance', icon: Camera, badge: activeSectionSessions.length > 0 ? 'Live' : undefined },
+    { id: 'my_attendance', label: 'My Attendance Logs', icon: Clock },
+    { id: 'recovery_planner', label: 'Attendance Recovery Planner', icon: TrendingUp },
+    { id: 'assignments', label: 'Assignments & Submissions', icon: FileText },
+    { id: 'quizzes', label: 'Quizzes & Assessments', icon: HelpCircle },
+    { id: 'coding_tests', label: 'Coding Lab Tests', icon: Code2 },
+    { id: 'engagement', label: 'Engagement & Risk Score', icon: Award },
+    { id: 'participation_marks', label: 'Class Participation Rubric', icon: MessageSquare },
+    {
+      id: 'notifications',
+      label: 'Notices & Announcements',
+      icon: Bell,
+      badge: (studentParticipationAlert || studentNotices.some(n => n.type === 'participation_alert')) ? 'Alert' : studentNotices.length > 0 ? String(studentNotices.length) : undefined,
+      badgeColor: (studentParticipationAlert || studentNotices.some(n => n.type === 'participation_alert')) ? 'bg-rose-600 text-white animate-pulse' : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-mono',
+    },
+    { id: 'correction_request', label: 'Attendance Correction Requests', icon: RefreshCw },
+    { id: 'settings', label: 'Settings & Profile', icon: UserIcon },
+  ];
+
+  const handleSelectNavTab = (tabId: string) => {
+    setActiveTab(tabId as any);
+    if (tabId === 'scan_attendance') {
+      setScanStep('consent');
+    } else {
+      stopCamera();
+    }
+  };
+
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
-      <div className="flex flex-col lg:flex-row gap-6 items-start">
-        {/* Left Vertical Side Panel */}
-        <aside className="w-full lg:w-64 shrink-0 bg-white border border-slate-200 rounded-xl p-3 shadow-xs lg:sticky lg:top-20">
-          <div className="px-3 py-2 border-b border-slate-100 mb-2">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Student Navigation</span>
-            <div className="text-xs font-bold text-slate-900 mt-0.5 truncate">{currentUser.name}</div>
-            <div className="text-[11px] text-slate-500 font-mono">{currentUser.rollNumber} · {studentSection?.name || 'Section'}</div>
+    <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6 w-full min-w-0">
+      {/* Mobile Slide-in Navigation Drawer */}
+      <StudentMobileDrawer
+        isOpen={mobileNavOpen}
+        onClose={() => setMobileNavOpen(false)}
+        navItems={studentNavItems}
+        activeTab={activeTab}
+        onSelectTab={handleSelectNavTab}
+        currentUser={currentUser}
+        sectionName={studentSection?.name}
+        photoUrl={activePhotoUrl}
+        isDarkMode={isDarkMode}
+        onToggleTheme={() => setIsDarkMode(!isDarkMode)}
+        onLogout={logout}
+      />
+
+      <div className="flex flex-col lg:flex-row gap-4 sm:gap-6 items-start">
+        {/* Desktop Left Vertical Side Panel */}
+        <aside className="hidden lg:block w-[276px] shrink-0 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-xs lg:sticky lg:top-20">
+          <div className="px-3 py-2 border-b border-slate-100 dark:border-slate-800 mb-2">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">Student Navigation</span>
+            <div className="text-xs font-bold text-slate-900 dark:text-white mt-0.5 truncate">{currentUser.name}</div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono truncate">{currentUser.rollNumber} · {studentSection?.name || 'Section'}</div>
           </div>
 
-          <nav className="flex flex-col gap-1 w-full text-xs">
-            {[
-              { id: 'dashboard', label: 'Dashboard Overview', icon: Award },
-              { id: 'scan_attendance', label: 'Verify & Scan Attendance', icon: Camera, badge: activeSectionSessions.length > 0 ? 'Live' : undefined },
-              { id: 'my_attendance', label: 'My Attendance Logs', icon: Clock },
-              { id: 'recovery_planner', label: 'Attendance Recovery Planner', icon: TrendingUp },
-              { id: 'assignments', label: 'Assignments & Submissions', icon: FileText },
-              { id: 'quizzes', label: 'Quizzes & Assessments', icon: HelpCircle },
-              { id: 'coding_tests', label: 'Coding Lab Tests', icon: Code2 },
-              { id: 'engagement', label: 'Engagement & Risk Score', icon: Award },
-              { id: 'participation_marks', label: 'Class Participation Rubric', icon: MessageSquare },
-              {
-                id: 'notifications',
-                label: 'Notices & Announcements',
-                icon: Bell,
-                badge: (studentParticipationAlert || studentNotices.some(n => n.type === 'participation_alert')) ? 'Alert' : studentNotices.length > 0 ? String(studentNotices.length) : undefined,
-                badgeColor: (studentParticipationAlert || studentNotices.some(n => n.type === 'participation_alert')) ? 'bg-rose-600 text-white animate-pulse' : 'bg-slate-100 text-slate-700 font-mono',
-              },
-              { id: 'correction_request', label: 'Attendance Correction Requests', icon: RefreshCw },
-            ].map(item => {
+          <nav aria-label="Student portal desktop navigation" className="flex flex-col gap-1 w-full text-xs">
+            {studentNavItems.map(item => {
               const Icon = item.icon;
               const active = activeTab === item.id;
               return (
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => {
-                    setActiveTab(item.id as any);
-                    if (item.id === 'scan_attendance') {
-                      setScanStep('consent');
-                    }
-                  }}
-                  className={`w-full flex items-center justify-between px-3 py-2 rounded-lg font-medium transition-colors cursor-pointer ${
-                    active ? 'bg-emerald-600 text-white' : 'text-slate-600 hover:bg-slate-100'
+                  onClick={() => handleSelectNavTab(item.id)}
+                  className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg font-medium transition-colors cursor-pointer text-left ${
+                    active
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                   }`}
                 >
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
                     <Icon className="w-4 h-4 shrink-0" />
-                    <span>{item.label}</span>
+                    <span className="truncate">{item.label}</span>
                   </div>
                   {item.badge && (
-                    <span className={`px-1.5 py-0.2 text-[10px] font-bold rounded ${item.badgeColor || 'bg-amber-400 text-slate-900 animate-pulse'}`}>
+                    <span className={`px-1.5 py-0.5 text-[10px] font-bold rounded shrink-0 ${item.badgeColor || 'bg-amber-400 text-slate-900 animate-pulse'}`}>
                       {item.badge}
                     </span>
                   )}
@@ -840,30 +902,44 @@ const MEDIAN_LIMIT = 0.78;
         </aside>
 
         {/* Main Content Area */}
-        <main className="flex-1 w-full space-y-6">
+        <main className="flex-1 min-w-0 w-full space-y-4 sm:space-y-6">
+          {portalError && (
+            <div className="p-3 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 rounded-xl text-xs text-rose-900 dark:text-rose-200 flex items-center justify-between gap-2">
+              <span>{portalError}</span>
+              <button
+                type="button"
+                onClick={() => setPortalError(null)}
+                aria-label="Dismiss error message"
+                className="text-rose-700 dark:text-rose-300 font-semibold px-2 py-1 rounded hover:bg-rose-100 dark:hover:bg-rose-900/50 cursor-pointer shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {/* Top Profile Header Card */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-            <div className="flex items-center gap-4">
-              <div className="relative">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
+            <div className="flex items-start sm:items-center gap-3 sm:gap-4 min-w-0 w-full lg:w-auto">
+              <div className="relative shrink-0">
                 <img
                   src={activePhotoUrl}
                   alt={currentUser.name}
-                  className="w-16 h-16 rounded-full object-cover ring-4 ring-emerald-50"
+                  className="w-12 h-12 sm:w-16 sm:h-16 rounded-full object-cover ring-4 ring-emerald-50 dark:ring-emerald-950/60"
                 />
-                <span className="absolute bottom-0 right-0 w-4 h-4 bg-emerald-500 border-2 border-white rounded-full" />
+                <span className="absolute bottom-0 right-0 w-3.5 h-3.5 sm:w-4 sm:h-4 bg-emerald-500 border-2 border-white dark:border-slate-900 rounded-full" />
               </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <h1 className="text-xl font-bold text-slate-900">{currentUser.name}</h1>
-                  <span className="text-xs px-2 py-0.5 rounded font-mono bg-slate-100 text-slate-700">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                  <h1 className="text-base sm:text-xl font-bold text-slate-900 dark:text-white break-words">{currentUser.name}</h1>
+                  <span className="text-[11px] sm:text-xs px-2 py-0.5 rounded font-mono bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
                     {currentUser.rollNumber}
                   </span>
                   {currentUser.attendanceRefLocked ? (
-                    <span className="text-[10px] font-semibold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200">
+                    <span className="text-[10px] font-semibold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 px-2 py-0.5 rounded border border-indigo-200 dark:border-indigo-800">
                       Attendance face: Enrolled
                     </span>
                   ) : (
-                    <span className="text-[10px] font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
+                    <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/60 px-2 py-0.5 rounded border border-amber-200 dark:border-amber-800">
                       Attendance face: Not enrolled
                     </span>
                   )}
@@ -871,15 +947,15 @@ const MEDIAN_LIMIT = 0.78;
                     <button
                       type="button"
                       onClick={() => setShowResetRefModal(true)}
-                      className="text-[11px] text-indigo-600 hover:text-indigo-800 underline font-semibold cursor-pointer"
+                      className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:text-indigo-800 underline font-semibold cursor-pointer"
                     >
                       Request reset
                     </button>
                   )}
                 </div>
-                <div className="flex flex-wrap items-center gap-3 mt-1">
-                  <p className="text-xs text-slate-500">
-                    {studentSection?.name || 'Section A'} · B.Tech Computer Science & Engineering · Academic Year 2025–26
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {studentSection?.name || 'Section A'} · B.Tech Computer Science & Engineering · 2025–26
                   </p>
                   {!hasRegisteredPhoto ? (
                     <button
@@ -892,12 +968,12 @@ const MEDIAN_LIMIT = 0.78;
                         setRegConsentAgreed(false);
                         setShowRegisterPhotoModal(true);
                       }}
-                      className="text-[11px] text-emerald-700 hover:text-emerald-900 underline font-semibold cursor-pointer"
+                      className="text-xs sm:text-[11px] text-emerald-700 dark:text-emerald-400 hover:text-emerald-900 underline font-semibold cursor-pointer"
                     >
                       Register Face Photo
                     </button>
                   ) : (
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
                         onClick={() => {
@@ -908,11 +984,11 @@ const MEDIAN_LIMIT = 0.78;
                           setRegConsentAgreed(true);
                           setShowRegisterPhotoModal(true);
                         }}
-                        className="text-[11px] text-emerald-700 hover:text-emerald-900 underline font-semibold cursor-pointer"
+                        className="text-xs sm:text-[11px] text-emerald-700 dark:text-emerald-400 hover:text-emerald-900 underline font-semibold cursor-pointer"
                       >
                         Change Photo
                       </button>
-                      <span className="text-slate-300">·</span>
+                      <span className="text-slate-300 dark:text-slate-600">·</span>
                       <button
                         type="button"
                         onClick={() => {
@@ -920,7 +996,7 @@ const MEDIAN_LIMIT = 0.78;
                           setPhotoChangeSubmitted(false);
                           setShowPhotoChangeModal(true);
                         }}
-                        className="text-[11px] text-indigo-600 hover:text-indigo-800 underline font-medium cursor-pointer"
+                        className="text-xs sm:text-[11px] text-indigo-600 dark:text-indigo-400 hover:text-indigo-800 underline font-medium cursor-pointer"
                       >
                         Request admin change
                       </button>
@@ -930,10 +1006,10 @@ const MEDIAN_LIMIT = 0.78;
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex items-center gap-2 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg">
-                <span className="text-xs text-slate-500">Overall Attendance:</span>
-                <span className={`text-sm font-bold font-mono ${overallStats.percentage >= systemSettings.attendanceThresholdPercent ? 'text-emerald-700' : 'text-rose-600'}`}>
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 sm:gap-3 w-full lg:w-auto shrink-0">
+              <div className="flex items-center justify-between sm:justify-start gap-2 px-3 py-2 sm:py-1.5 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-lg">
+                <span className="text-xs text-slate-500 dark:text-slate-400">Overall Attendance:</span>
+                <span className={`text-sm font-bold font-mono ${overallStats.percentage >= systemSettings.attendanceThresholdPercent ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
                   {overallStats.percentage}%
                 </span>
               </div>
@@ -945,9 +1021,9 @@ const MEDIAN_LIMIT = 0.78;
                   setScanStep('consent');
                   initializeLivenessChallenges();
                 }}
-                className="flex items-center gap-1.5 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg shadow-xs transition-colors cursor-pointer"
+                className="flex items-center justify-center gap-1.5 px-4 py-2.5 sm:py-2 min-h-[44px] sm:min-h-0 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg shadow-xs transition-colors cursor-pointer whitespace-nowrap"
               >
-                <Camera className="w-4 h-4" />
+                <Camera className="w-4 h-4 shrink-0" />
                 <span>Verify & Scan Attendance</span>
               </button>
             </div>
@@ -955,46 +1031,47 @@ const MEDIAN_LIMIT = 0.78;
 
           {/* TAB 1: DASHBOARD */}
           {activeTab === 'dashboard' && (
-            <div className="space-y-6">
+            <div className="space-y-4 sm:space-y-6">
               {/* Critical Participation Score Alert Banner (<60% Threshold) */}
               {studentParticipationAlert && !dashboardBannerDismissed && (
-                <div className="bg-gradient-to-r from-rose-50 via-amber-50 to-orange-50 border-2 border-rose-300 rounded-2xl p-5 shadow-sm space-y-4 relative">
+                <div className="bg-gradient-to-r from-rose-50 via-amber-50 to-orange-50 dark:from-rose-950/60 dark:via-amber-950/40 dark:to-slate-900 border-2 border-rose-300 dark:border-rose-800 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4 relative">
                   <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-                    <div className="flex items-start gap-3.5">
-                      <div className="w-10 h-10 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0 shadow-sm animate-bounce">
+                    <div className="flex items-start gap-3 min-w-0">
+                      <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0 shadow-sm animate-bounce">
                         <AlertTriangle className="w-5 h-5" />
                       </div>
-                      <div>
+                      <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="px-2 py-0.5 text-[10px] font-black uppercase tracking-wider bg-rose-600 text-white rounded-md">
                             Critical Engagement Alert
                           </span>
-                          <span className="text-xs font-mono font-bold text-rose-800">
-                            Current Score: {studentParticipationAlert.scorePercentage}% (Target: {studentParticipationAlert.thresholdPercent}%)
+                          <span className="text-xs font-mono font-bold text-rose-800 dark:text-rose-300">
+                            Current: {studentParticipationAlert.scorePercentage}% (Target: {studentParticipationAlert.thresholdPercent}%)
                           </span>
                         </div>
-                        <h3 className="text-sm sm:text-base font-bold text-slate-900 mt-1">
+                        <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white mt-1">
                           Participation Score Below Critical Threshold (60%)
                         </h3>
-                        <p className="text-xs text-slate-600 mt-0.5">
+                        <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
                           Your provisional score in <strong>{studentParticipationAlert.subjectName}</strong> is{' '}
-                          <strong className="text-rose-700 font-mono">{studentParticipationAlert.currentScore.toFixed(2)} / 5.0 marks</strong>.
-                          You need <strong className="text-amber-800 font-mono">+{studentParticipationAlert.pointsNeeded.toFixed(2)} pts</strong> to cross the 60% requirement and avoid academic risk.
+                          <strong className="text-rose-700 dark:text-rose-400 font-mono">{studentParticipationAlert.currentScore.toFixed(2)} / 5.0 marks</strong>.
+                          You need <strong className="text-amber-800 dark:text-amber-300 font-mono">+{studentParticipationAlert.pointsNeeded.toFixed(2)} pts</strong> to cross the 60% requirement and avoid academic risk.
                         </p>
                       </div>
                     </div>
-                    <div className="flex items-center gap-2 self-end sm:self-auto">
+                    <div className="flex items-center gap-2 self-stretch sm:self-auto shrink-0">
                       <button
                         type="button"
                         onClick={() => setActiveTab('notifications')}
-                        className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold rounded-lg shadow-2xs transition-colors cursor-pointer"
+                        className="flex-1 sm:flex-initial px-3 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold rounded-lg shadow-2xs transition-colors cursor-pointer"
                       >
                         View in Notices
                       </button>
                       <button
                         type="button"
                         onClick={() => setDashboardBannerDismissed(true)}
-                        className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-white/60 transition-colors"
+                        aria-label="Dismiss participation alert"
+                        className="text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-white p-2 rounded-lg hover:bg-white/60 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                         title="Dismiss Alert"
                       >
                         <X className="w-4 h-4" />
@@ -1003,38 +1080,39 @@ const MEDIAN_LIMIT = 0.78;
                   </div>
 
                   {/* Recovery Action Suggestions */}
-                  <div className="bg-white/80 backdrop-blur-xs rounded-xl p-3.5 border border-rose-200/60 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-slate-800 uppercase tracking-wide flex items-center gap-1.5">
-                        <Sparkles className="w-3.5 h-3.5 text-amber-600" />
-                        <span>Recommended Score Recovery Actions (Click to Complete)</span>
+                  <div className="bg-white/85 dark:bg-slate-900/80 backdrop-blur-xs rounded-xl p-3.5 border border-rose-200/60 dark:border-rose-900/60 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-slate-800 dark:text-slate-200 uppercase tracking-wide flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                        <span>Recommended Score Recovery Actions</span>
                       </span>
-                      <span className="text-[11px] text-slate-500 font-medium hidden sm:inline">Boost your rubric marks directly</span>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium hidden sm:inline">Boost your rubric marks directly</span>
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-1">
                       {studentParticipationAlert.recommendations.map((rec, idx) => (
-                        <div
+                        <button
                           key={idx}
-                          className="p-3 bg-white border border-slate-200 hover:border-indigo-400 rounded-lg shadow-2xs flex flex-col justify-between gap-2 transition-all hover:shadow-xs group cursor-pointer"
+                          type="button"
+                          className="p-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-indigo-400 rounded-lg shadow-2xs flex flex-col justify-between gap-2 transition-all hover:shadow-xs group cursor-pointer text-left w-full"
                           onClick={() => setActiveTab(rec.actionTab)}
                         >
-                          <div>
-                            <div className="flex items-center justify-between gap-1">
-                              <span className="text-xs font-semibold text-slate-900 group-hover:text-indigo-600 line-clamp-1">
+                          <div className="w-full">
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="text-xs font-semibold text-slate-900 dark:text-white group-hover:text-indigo-600 dark:group-hover:text-indigo-400 line-clamp-1">
                                 {rec.title}
                               </span>
-                              <span className="text-[10px] font-bold font-mono px-1.5 py-0.2 bg-emerald-100 text-emerald-800 rounded shrink-0">
+                              <span className="text-[10px] font-bold font-mono px-1.5 py-0.5 bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-300 rounded shrink-0">
                                 {rec.potentialGain}
                               </span>
                             </div>
-                            <p className="text-[11px] text-slate-500 mt-1 line-clamp-2">{rec.description}</p>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 line-clamp-2">{rec.description}</p>
                           </div>
-                          <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-600 pt-1 border-t border-slate-100">
+                          <div className="flex items-center justify-between w-full text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 pt-1.5 border-t border-slate-100 dark:border-slate-700">
                             <span>Take Action Now</span>
                             <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
                           </div>
-                        </div>
+                        </button>
                       ))}
                     </div>
                   </div>
@@ -1042,11 +1120,11 @@ const MEDIAN_LIMIT = 0.78;
               )}
 
               {overallStats.percentage < systemSettings.attendanceThresholdPercent && (
-                <div className="bg-rose-50 border border-rose-200 rounded-xl p-4 flex items-start gap-3">
-                  <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
-                  <div className="flex-1 text-xs text-rose-900">
+                <div className="bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 rounded-xl p-4 flex items-start gap-3">
+                  <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                  <div className="flex-1 min-w-0 text-xs text-rose-900 dark:text-rose-200">
                     <h4 className="font-semibold text-sm">Attendance Below Institutional Minimum (75%)</h4>
-                    <p className="mt-0.5 text-rose-700">
+                    <p className="mt-0.5 text-rose-700 dark:text-rose-300">
                       Your current aggregate attendance is <strong>{overallStats.percentage}%</strong>.
                     </p>
                   </div>
@@ -1054,14 +1132,14 @@ const MEDIAN_LIMIT = 0.78;
               )}
 
               {activeSectionSessions.length > 0 && (
-                <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-4 flex items-center justify-between">
-                  <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-lg bg-indigo-600 text-white flex items-center justify-center animate-pulse">
+                <div className="bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-lg bg-indigo-600 text-white flex items-center justify-center animate-pulse shrink-0">
                       <QrCode className="w-5 h-5" />
                     </div>
-                    <div>
-                      <h4 className="font-semibold text-sm text-indigo-950">Active Class Attendance in Progress!</h4>
-                      <p className="text-xs text-indigo-700">Faculty has opened rotating QR attendance session.</p>
+                    <div className="min-w-0">
+                      <h4 className="font-semibold text-sm text-indigo-950 dark:text-indigo-100">Active Class Attendance in Progress!</h4>
+                      <p className="text-xs text-indigo-700 dark:text-indigo-300">Faculty has opened rotating QR attendance session.</p>
                     </div>
                   </div>
                   <button
@@ -1071,36 +1149,37 @@ const MEDIAN_LIMIT = 0.78;
                       setScanStep('consent');
                       initializeLivenessChallenges();
                     }}
-                    className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                    className="w-full sm:w-auto px-4 py-2.5 sm:py-2 min-h-[42px] sm:min-h-0 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg cursor-pointer shrink-0"
                   >
                     Scan Now
                   </button>
                 </div>
               )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                <div className="bg-white border border-slate-200 rounded-xl p-4">
-                  <span className="text-xs text-slate-500 font-medium">Overall Attendance</span>
-                  <div className="mt-2 text-2xl font-bold font-mono text-slate-900">{overallStats.percentage}%</div>
+              {/* Dashboard Summary KPI Cards (2-col on mobile, 4-col on desktop) */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 sm:p-4 min-w-0">
+                  <span className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 font-medium block truncate">Overall Attendance</span>
+                  <div className="mt-1.5 sm:mt-2 text-xl sm:text-2xl font-bold font-mono text-slate-900 dark:text-white">{overallStats.percentage}%</div>
                 </div>
-                <div className="bg-white border border-slate-200 rounded-xl p-4">
-                  <span className="text-xs text-slate-500 font-medium">Engagement Level</span>
-                  <div className="mt-2 text-lg font-bold text-emerald-700">{studentEngagement.level}</div>
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 sm:p-4 min-w-0">
+                  <span className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 font-medium block truncate">Engagement Level</span>
+                  <div className="mt-1.5 sm:mt-2 text-base sm:text-lg font-bold text-emerald-700 dark:text-emerald-400 break-words">{studentEngagement.level}</div>
                 </div>
-                <div className="bg-white border border-slate-200 rounded-xl p-4">
-                  <span className="text-xs text-slate-500 font-medium">Pending Assignments</span>
-                  <div className="mt-2 text-2xl font-bold font-mono text-slate-900">
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 sm:p-4 min-w-0">
+                  <span className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 font-medium block truncate">Pending Assignments</span>
+                  <div className="mt-1.5 sm:mt-2 text-xl sm:text-2xl font-bold font-mono text-slate-900 dark:text-white">
                     {assignments.filter(a => a.sectionId === currentUser.sectionId && !assignmentSubmissions.some(s => s.assignmentId === a.id && s.studentId === currentUser.id)).length}
                   </div>
                 </div>
-                <div className="bg-white border border-slate-200 rounded-xl p-4">
-                  <span className="text-xs text-slate-500 font-medium">Provisional Participation</span>
-                  <div className="mt-2 flex items-baseline gap-2">
-                    <span className={`text-2xl font-bold font-mono ${studentParticipationAlert ? 'text-rose-600' : 'text-indigo-700'}`}>
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 sm:p-4 min-w-0">
+                  <span className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 font-medium block truncate">Provisional Participation</span>
+                  <div className="mt-1.5 sm:mt-2 flex flex-wrap items-baseline gap-1.5">
+                    <span className={`text-xl sm:text-2xl font-bold font-mono ${studentParticipationAlert ? 'text-rose-600 dark:text-rose-400' : 'text-indigo-700 dark:text-indigo-400'}`}>
                       {(participationScores.find(p => p.studentId === currentUser.id)?.provisionalScore || (studentParticipationAlert ? studentParticipationAlert.currentScore : 4.2)).toFixed(1)} / 5.0
                     </span>
                     {studentParticipationAlert && (
-                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-200">
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-900/50 text-rose-800 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
                         &lt; {systemSettings.lowParticipationThresholdPercent ?? 60}%
                       </span>
                     )}
@@ -1123,16 +1202,16 @@ const MEDIAN_LIMIT = 0.78;
 
           {/* TAB 2: VERIFY AND SCAN ATTENDANCE */}
           {activeTab === 'scan_attendance' && (
-            <div className="max-w-2xl mx-auto bg-white border border-slate-200 rounded-xl p-6 shadow-sm space-y-6">
-              <div className="text-center pb-4 border-b border-slate-100">
-                <h2 className="text-lg font-bold text-slate-900">Attendance Verification & QR Scan</h2>
-                <div className="mt-2 inline-block px-3 py-1 bg-amber-50 border border-amber-200 text-amber-900 text-[11px] rounded-lg">
+            <div className="max-w-2xl mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-6 shadow-sm space-y-5 sm:space-y-6">
+              <div className="text-center pb-4 border-b border-slate-100 dark:border-slate-800">
+                <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">Attendance Verification & QR Scan</h2>
+                <div className="mt-2 inline-block px-3 py-1.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-[11px] rounded-lg">
                   Browser-based verification. It reduces proxy attendance but cannot guarantee that fraud is impossible.
                 </div>
               </div>
 
               {/* Workflow Stepper */}
-              <div className="flex items-center justify-between px-4">
+              <div className="grid grid-cols-4 gap-1 px-0 sm:px-4">
                 {[
                   { id: 'consent', label: '1. Consent' },
                   { id: 'challenge', label: '2. Liveness' },
@@ -1145,11 +1224,11 @@ const MEDIAN_LIMIT = 0.78;
                     (step.id === 'challenge' && (scanStep === 'matching' || scanStep === 'scanner' || scanStep === 'result')) ||
                     (step.id === 'matching' && (scanStep === 'scanner' || scanStep === 'result'));
                   return (
-                    <div key={step.id} className="flex flex-col items-center">
-                      <div className={`w-7 h-7 rounded-full text-xs font-semibold flex items-center justify-center ${active ? 'bg-emerald-600 text-white' : isPast ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-400'}`}>
+                    <div key={step.id} className="flex flex-col items-center text-center">
+                      <div className={`w-8 h-8 sm:w-7 sm:h-7 rounded-full text-xs font-semibold flex items-center justify-center ${active ? 'bg-emerald-600 text-white' : isPast ? 'bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-300' : 'bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-500'}`}>
                         {isPast ? '✓' : step.label[0]}
                       </div>
-                      <span className={`text-[11px] mt-1 ${active ? 'font-semibold text-slate-900' : 'text-slate-400'}`}>
+                      <span className={`text-[11px] mt-1 ${active ? 'font-semibold text-slate-900 dark:text-white' : 'text-slate-400 dark:text-slate-500'}`}>
                         {step.label.slice(3)}
                       </span>
                     </div>
@@ -1159,28 +1238,28 @@ const MEDIAN_LIMIT = 0.78;
 
               {/* Step 1: Consent */}
               {scanStep === 'consent' && (
-                <div className="space-y-4 py-2">
+                <div className="space-y-4 py-1 sm:py-2">
                   {!hasRegisteredPhoto && (
-                    <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-900 flex items-center justify-between">
+                    <div className="p-3 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 rounded-lg text-xs text-rose-900 dark:text-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                       <span>You have not registered your face photo yet.</span>
                       <button
                         type="button"
                         onClick={() => setShowRegisterPhotoModal(true)}
-                        className="px-3 py-1 bg-rose-700 text-white rounded font-semibold cursor-pointer"
+                        className="w-full sm:w-auto px-3 py-2 sm:py-1.5 bg-rose-700 hover:bg-rose-800 text-white rounded-lg font-semibold cursor-pointer"
                       >
                         Register Photo First
                       </button>
                     </div>
                   )}
 
-                  <label className="flex items-start gap-3 p-3 bg-white border border-slate-200 rounded-lg cursor-pointer">
+                  <label className="flex items-start gap-3 p-3.5 bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 rounded-lg cursor-pointer">
                     <input
                       type="checkbox"
                       checked={consentAgreed}
                       onChange={e => setConsentAgreed(e.target.checked)}
-                      className="mt-0.5 rounded text-emerald-600"
+                      className="mt-0.5 w-4 h-4 rounded text-emerald-600 shrink-0"
                     />
-                    <span className="text-xs text-slate-700">
+                    <span className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
                       I grant consent for transient facial verification against my student photo for recording attendance today.
                     </span>
                   </label>
@@ -1193,7 +1272,7 @@ const MEDIAN_LIMIT = 0.78;
                       setScanStep('challenge');
                       startFrontCamera();
                     }}
-                    className="w-full py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                    className="w-full py-3 min-h-[46px] px-4 bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 dark:disabled:bg-slate-700 text-white text-xs sm:text-sm font-semibold rounded-xl cursor-pointer transition-colors"
                   >
                     Proceed to Liveness Challenge &rarr;
                   </button>
@@ -1202,23 +1281,23 @@ const MEDIAN_LIMIT = 0.78;
 
               {/* Step 2: Liveness Challenge */}
               {scanStep === 'challenge' && (
-                <div className="space-y-4 py-2">
-                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-center space-y-2">
-                    <span className="text-xs font-semibold text-amber-900 uppercase tracking-wide">
+                <div className="space-y-4 py-1 sm:py-2">
+                  <div className="p-3.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-xl text-center space-y-2">
+                    <span className="text-xs font-semibold text-amber-900 dark:text-amber-300 uppercase tracking-wide">
                       Random Liveness Challenge:
                     </span>
-                    <p className="text-sm font-bold text-amber-950 font-mono">
+                    <p className="text-sm font-bold text-amber-950 dark:text-amber-100 font-mono">
                       "{livenessChallenges[currentChallengeIndex] || 'Blink your eyes twice'}"
                     </p>
-                    <div className="pt-2 border-t border-amber-200 flex items-center justify-between text-xs">
-                      <span className="text-amber-800">Stuck or didn't detect?</span>
+                    <div className="pt-2 border-t border-amber-200 dark:border-amber-800/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                      <span className="text-amber-800 dark:text-amber-300">Stuck or didn&apos;t detect?</span>
                       <button
                         type="button"
                         onClick={() => {
                           initializeLivenessChallenges();
                           setChallengeStatusMessage('New challenge loaded. Try again.');
                         }}
-                        className="px-3 py-1 bg-amber-700 hover:bg-amber-800 text-white rounded font-semibold cursor-pointer transition-colors"
+                        className="w-full sm:w-auto px-3 py-2 sm:py-1 bg-amber-700 hover:bg-amber-800 text-white rounded-lg font-semibold cursor-pointer transition-colors"
                       >
                         Refresh Challenge
                       </button>
@@ -1226,10 +1305,10 @@ const MEDIAN_LIMIT = 0.78;
                   </div>
 
                   {cameraError && (
-                    <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-900">{cameraError}</div>
+                    <div className="p-3 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 rounded-lg text-xs text-rose-900 dark:text-rose-200">{cameraError}</div>
                   )}
 
-                  <div className="relative w-full h-72 bg-slate-900 rounded-xl overflow-hidden flex flex-col items-center justify-center border-2 border-slate-700">
+                  <div className="relative w-full aspect-[4/5] sm:aspect-video max-h-[55dvh] sm:h-72 bg-slate-900 rounded-xl overflow-hidden flex flex-col items-center justify-center border-2 border-slate-700">
                     <video
                       ref={videoRef}
                       autoPlay
@@ -1238,7 +1317,7 @@ const MEDIAN_LIMIT = 0.78;
                       className="absolute inset-0 w-full h-full object-cover transform -scale-x-100"
                     />
                     <canvas ref={liveCaptureCanvasRef} className="hidden" />
-                    <div className="absolute inset-x-8 top-4 bg-slate-950/80 px-3 py-1.5 rounded-lg border border-emerald-500/40 text-center">
+                    <div className="absolute inset-x-3 sm:inset-x-8 top-3 bg-slate-950/85 px-3 py-2 rounded-lg border border-emerald-500/40 text-center">
                       <div className="text-xs font-mono text-emerald-400">{challengeStatusMessage}</div>
                     </div>
                   </div>
@@ -1247,18 +1326,18 @@ const MEDIAN_LIMIT = 0.78;
 
               {/* Step 3: Match (PART 1 REQUIREMENTS) */}
               {scanStep === 'matching' && (
-                <div className="py-6 space-y-6 text-center">
-                  <h3 className="text-sm font-bold text-slate-900">
+                <div className="py-4 sm:py-6 space-y-5 sm:space-y-6 text-center">
+                  <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
                     {matchAnalysisState === 'comparing' && 'Comparing facial features...'}
                     {matchAnalysisState === 'match' && 'Face verified'}
                     {matchAnalysisState === 'no_match' && "Face doesn't match"}
                   </h3>
 
-                  {/* Two circular/rounded image panels side by side (stack vertically on phone) */}
-                  <div className="flex flex-col sm:flex-row items-center justify-center gap-6">
+                  {/* Two circular/rounded image panels side by side (responsive on mobile) */}
+                  <div className="flex flex-row items-center justify-center gap-5 sm:gap-8">
                     {/* LEFT: Registered Photo */}
                     <div className="text-center">
-                      <div className="w-28 h-28 rounded-full overflow-hidden border-4 border-indigo-600 mx-auto bg-slate-100 flex items-center justify-center relative shadow-md">
+                      <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full overflow-hidden border-4 border-indigo-600 mx-auto bg-slate-100 dark:bg-slate-800 flex items-center justify-center relative shadow-md">
                         {registeredPhotoLoading ? (
                           <div className="w-6 h-6 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" />
                         ) : registeredPhotoError ? (
@@ -1269,29 +1348,29 @@ const MEDIAN_LIMIT = 0.78;
                           <span className="text-xs text-slate-400">No Photo</span>
                         )}
                       </div>
-                      <span className="text-xs font-semibold text-slate-700 mt-2 block">Registered Photo</span>
+                      <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 mt-2 block">Registered Photo</span>
                     </div>
 
                     {/* RIGHT: Live Capture */}
                     <div className="text-center">
-                      <div className="w-28 h-28 rounded-full overflow-hidden border-4 border-emerald-500 mx-auto bg-slate-100 flex items-center justify-center shadow-md">
+                      <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full overflow-hidden border-4 border-emerald-500 mx-auto bg-slate-100 dark:bg-slate-800 flex items-center justify-center shadow-md">
                         {liveCaptureDataUrl ? (
                           <img src={liveCaptureDataUrl} alt="Live Capture" className="w-full h-full object-cover" />
                         ) : (
                           <span className="text-xs text-slate-400">Captured</span>
                         )}
                       </div>
-                      <span className="text-xs font-semibold text-slate-700 mt-2 block">Live Capture</span>
+                      <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 mt-2 block">Live Capture</span>
                     </div>
                   </div>
 
                   {registeredPhotoError && (
-                    <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-900 space-y-2">
+                    <div className="p-3 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 rounded-lg text-xs text-rose-900 dark:text-rose-200 space-y-2">
                       <p>Registered photo could not be loaded.</p>
                       <button
                         type="button"
                         onClick={executeFaceMatch}
-                        className="px-3 py-1 bg-rose-700 text-white rounded text-xs font-semibold cursor-pointer"
+                        className="px-4 py-2 bg-rose-700 text-white rounded-lg text-xs font-semibold cursor-pointer"
                       >
                         Retry
                       </button>
@@ -1300,8 +1379,8 @@ const MEDIAN_LIMIT = 0.78;
 
                   {matchAnalysisState === 'no_match' && !registeredPhotoError && (
                     <div className="space-y-3">
-                      <p className="text-xs text-rose-600 font-semibold">Face doesn't match institutional enrollment record.</p>
-                      <p className="text-xs text-slate-500 italic">Tip: Face a window or light, remove glasses or a cap if possible, and keep a neutral expression.</p>
+                      <p className="text-xs text-rose-600 dark:text-rose-400 font-semibold">Face doesn&apos;t match institutional enrollment record.</p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 italic">Tip: Face a window or light, remove glasses or a cap if possible, and keep a neutral expression.</p>
                       {matchAttemptsCount < 3 ? (
                         <button
                           type="button"
@@ -1310,7 +1389,7 @@ const MEDIAN_LIMIT = 0.78;
                             initializeLivenessChallenges();
                             startFrontCamera();
                           }}
-                          className="px-4 py-2 bg-indigo-600 text-white rounded-lg text-xs font-semibold cursor-pointer"
+                          className="w-full sm:w-auto px-5 py-2.5 min-h-[44px] bg-indigo-600 text-white rounded-xl text-xs font-semibold cursor-pointer"
                         >
                           Try again ({3 - matchAttemptsCount} attempts left)
                         </button>
@@ -1318,7 +1397,7 @@ const MEDIAN_LIMIT = 0.78;
                         <button
                           type="button"
                           onClick={() => setShowTeacherReviewModal(true)}
-                          className="px-4 py-2 bg-rose-700 text-white rounded-lg text-xs font-semibold cursor-pointer"
+                          className="w-full sm:w-auto px-5 py-2.5 min-h-[44px] bg-rose-700 text-white rounded-xl text-xs font-semibold cursor-pointer"
                         >
                           Request teacher-assisted review
                         </button>
@@ -1328,7 +1407,7 @@ const MEDIAN_LIMIT = 0.78;
 
                   {matchAnalysisState === 'match' && (
                     <div className="space-y-4 pt-2">
-                      <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900 font-bold">
+                      <div className="p-3 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 rounded-lg text-xs text-emerald-900 dark:text-emerald-200 font-bold">
                         Face verified successfully!
                       </div>
                       <button
@@ -1337,7 +1416,7 @@ const MEDIAN_LIMIT = 0.78;
                           setScanStep('scanner');
                           startBackCamera();
                         }}
-                        className="px-6 py-3 bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold rounded-xl shadow-md cursor-pointer animate-pulse"
+                        className="w-full sm:w-auto px-6 py-3 min-h-[46px] bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold rounded-xl shadow-md cursor-pointer animate-pulse"
                       >
                         Scan QR &rarr;
                       </button>
@@ -1348,30 +1427,36 @@ const MEDIAN_LIMIT = 0.78;
 
               {/* Step 4: Scan QR (PART 2 REQUIREMENTS) */}
               {scanStep === 'scanner' && (
-                <div className="space-y-4 py-2">
-                  <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3 text-xs text-emerald-900">
-                    Face match verified. Point back camera at faculty's dynamic QR code.
+                <div className="space-y-4 py-1 sm:py-2">
+                  <div className="bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 rounded-lg p-3 text-xs text-emerald-900 dark:text-emerald-200">
+                    Face match verified. Point back camera at faculty&apos;s dynamic QR code.
                   </div>
 
-                  <div className="relative w-full h-64 bg-slate-950 rounded-xl border-2 border-indigo-500/50 flex flex-col items-center justify-center overflow-hidden">
+                  {cameraError && (
+                    <div className="p-3 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-900 dark:text-amber-200">
+                      {cameraError}
+                    </div>
+                  )}
+
+                  <div className="relative w-full aspect-square sm:aspect-video max-h-[50dvh] sm:h-64 bg-slate-950 rounded-xl border-2 border-indigo-500/50 flex flex-col items-center justify-center overflow-hidden">
                     <video ref={videoRef} autoPlay playsInline muted className="absolute inset-0 w-full h-full object-cover" />
-                    <div className="w-44 h-44 border-2 border-dashed border-emerald-400 rounded-lg flex items-center justify-center relative pointer-events-none">
-                      <QrCode className="w-16 h-16 text-slate-400/40" />
+                    <div className="w-40 h-40 sm:w-44 sm:h-44 border-2 border-dashed border-emerald-400 rounded-lg flex items-center justify-center relative pointer-events-none">
+                      <QrCode className="w-14 h-14 sm:w-16 sm:h-16 text-slate-400/40" />
                     </div>
                   </div>
 
                   {activeSectionSessions.length > 0 ? (
-                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
-                      <span className="text-xs font-semibold text-slate-700 block">Active Faculty Sessions:</span>
+                    <div className="p-3 bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 rounded-xl space-y-2.5">
+                      <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">Active Faculty Sessions:</span>
                       {activeSectionSessions.map(sess => {
                         const subj = subjects.find(s => s.id === sess.subjectId);
                         const isAllotted = studentSubjects.some(sub => sub.id === sess.subjectId);
 
                         return (
-                          <div key={sess.id} className="flex items-center justify-between p-2 bg-white border border-slate-200 rounded-md text-xs">
-                            <div>
-                              <div className="font-semibold text-slate-900">{subj?.name}</div>
-                              <div className="text-slate-500 font-mono text-[10px]">Room {sess.room}</div>
+                          <div key={sess.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs">
+                            <div className="min-w-0">
+                              <div className="font-semibold text-slate-900 dark:text-white truncate">{subj?.name}</div>
+                              <div className="text-slate-500 dark:text-slate-400 font-mono text-[10px]">Room {sess.room}</div>
                             </div>
                             <button
                               type="button"
@@ -1384,7 +1469,7 @@ const MEDIAN_LIMIT = 0.78;
                                 }
                                 // Check expiration (2 minutes)
                                 if (!verificationVerifiedAt || Date.now() - verificationVerifiedAt > 120000) {
-                                  alert('Verification expired. Please restart from liveness step.');
+                                  setPortalError('Verification expired. Please restart from the liveness step.');
                                   setScanStep('consent');
                                   return;
                                 }
@@ -1401,7 +1486,7 @@ const MEDIAN_LIMIT = 0.78;
                                 });
                                 setScanStep('result');
                               }}
-                              className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold rounded text-xs cursor-pointer"
+                              className="w-full sm:w-auto px-3.5 py-2.5 sm:py-1.5 min-h-[42px] sm:min-h-0 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold rounded-lg text-xs cursor-pointer shrink-0"
                             >
                               Scan & Record Attendance
                             </button>
@@ -1410,7 +1495,7 @@ const MEDIAN_LIMIT = 0.78;
                       })}
                     </div>
                   ) : (
-                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-500 text-center">
+                    <div className="p-3 bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-500 dark:text-slate-400 text-center">
                       No active session currently started by faculty in your section.
                     </div>
                   )}
@@ -1420,14 +1505,14 @@ const MEDIAN_LIMIT = 0.78;
               {/* Step 5: Result */}
               {scanStep === 'result' && scanResult && (
                 <div className="py-4 text-center space-y-4">
-                  <div className={`w-16 h-16 rounded-full mx-auto flex items-center justify-center ${scanResult.success ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'}`}>
+                  <div className={`w-16 h-16 rounded-full mx-auto flex items-center justify-center ${scanResult.success ? 'bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-400' : 'bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-400'}`}>
                     {scanResult.success ? <CheckCircle2 className="w-8 h-8" /> : <AlertCircle className="w-8 h-8" />}
                   </div>
                   <div>
-                    <h3 className={`text-base font-bold ${scanResult.success ? 'text-emerald-900' : 'text-rose-900'}`}>
+                    <h3 className={`text-base font-bold ${scanResult.success ? 'text-emerald-900 dark:text-emerald-300' : 'text-rose-900 dark:text-rose-300'}`}>
                       {scanResult.success ? 'Attendance Verified & Logged!' : 'Attendance Rejected'}
                     </h3>
-                    <p className="text-xs text-slate-600 mt-1 max-w-md mx-auto">{scanResult.message}</p>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 max-w-md mx-auto">{scanResult.message}</p>
                   </div>
                   <button
                     type="button"
@@ -1435,7 +1520,7 @@ const MEDIAN_LIMIT = 0.78;
                       setScanStep('consent');
                       setScanResult(null);
                     }}
-                    className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer"
+                    className="w-full sm:w-auto px-5 py-2.5 min-h-[44px] text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg cursor-pointer"
                   >
                     New Scan
                   </button>
@@ -1446,48 +1531,112 @@ const MEDIAN_LIMIT = 0.78;
 
           {/* MY ATTENDANCE */}
           {activeTab === 'my_attendance' && (
-            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-              <h3 className="font-semibold text-slate-900 text-sm">My Attendance History</h3>
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-slate-50 text-slate-500 font-semibold border-b border-slate-200">
-                    <tr>
-                      <th className="p-3">Date</th>
-                      <th className="p-3">Subject</th>
-                      <th className="p-3">Status</th>
-                      <th className="p-3">Verification Method</th>
-                      <th className="p-3">Scan Time</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-semibold text-slate-900 dark:text-white text-sm sm:text-base">My Attendance History</h3>
+                <span className="text-xs font-mono text-slate-500 dark:text-slate-400">{studentRecords.length} records</span>
+              </div>
+
+              {studentRecords.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800/40 rounded-xl border border-slate-200/70 dark:border-slate-800">
+                  No attendance logs recorded yet.
+                </div>
+              ) : (
+                <>
+                  {/* Mobile Card Layout */}
+                  <div className="md:hidden space-y-2.5">
                     {studentRecords.map(rec => {
                       const subj = subjects.find(s => s.id === rec.subjectId);
+                      const isPresent = rec.status === 'Present';
                       return (
-                        <tr key={rec.id}>
-                          <td className="p-3 font-mono">{rec.date}</td>
-                          <td className="p-3 font-medium text-slate-900">{subj?.name}</td>
-                          <td className="p-3"><span className="px-2 py-0.5 rounded font-bold text-[10px] bg-emerald-100 text-emerald-800">{rec.status}</span></td>
-                          <td className="p-3 font-mono text-slate-600">{rec.verificationType || 'Face+QR (browser-side)'}</td>
-                          <td className="p-3 font-mono text-slate-500">{rec.scanTime}</td>
-                        </tr>
+                        <div
+                          key={rec.id}
+                          className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/80 space-y-2 text-xs"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="font-bold text-slate-900 dark:text-white break-words">
+                                {subj?.name || rec.subjectId}
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                {rec.date} · {rec.scanTime || '—'}
+                              </div>
+                            </div>
+                            <span
+                              className={`px-2 py-0.5 rounded font-bold text-[10px] shrink-0 ${
+                                isPresent
+                                  ? 'bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-300'
+                                  : 'bg-rose-100 dark:bg-rose-900/50 text-rose-800 dark:text-rose-300'
+                              }`}
+                            >
+                              {rec.status}
+                            </span>
+                          </div>
+                          <div className="pt-2 border-t border-slate-200/70 dark:border-slate-700/70 flex items-center justify-between gap-2 text-[11px]">
+                            <span className="text-slate-500 dark:text-slate-400">Verification</span>
+                            <span className="font-mono text-slate-700 dark:text-slate-300 truncate">
+                              {rec.verificationType || 'Face+QR (browser-side)'}
+                            </span>
+                          </div>
+                        </div>
                       );
                     })}
-                  </tbody>
-                </table>
-              </div>
+                  </div>
+
+                  {/* Tablet/Desktop Table Layout (Contained Scroll) */}
+                  <div className="hidden md:block overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
+                    <table className="w-full min-w-[580px] text-left text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-500 dark:text-slate-400 font-semibold border-b border-slate-200 dark:border-slate-700">
+                        <tr>
+                          <th className="p-3">Date</th>
+                          <th className="p-3">Subject</th>
+                          <th className="p-3">Status</th>
+                          <th className="p-3">Verification Method</th>
+                          <th className="p-3">Scan Time</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {studentRecords.map(rec => {
+                          const subj = subjects.find(s => s.id === rec.subjectId);
+                          const isPresent = rec.status === 'Present';
+                          return (
+                            <tr key={rec.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                              <td className="p-3 font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap">{rec.date}</td>
+                              <td className="p-3 font-medium text-slate-900 dark:text-white">{subj?.name}</td>
+                              <td className="p-3">
+                                <span
+                                  className={`px-2 py-0.5 rounded font-bold text-[10px] ${
+                                    isPresent
+                                      ? 'bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-300'
+                                      : 'bg-rose-100 dark:bg-rose-900/50 text-rose-800 dark:text-rose-300'
+                                  }`}
+                                >
+                                  {rec.status}
+                                </span>
+                              </td>
+                              <td className="p-3 font-mono text-slate-600 dark:text-slate-300">{rec.verificationType || 'Face+QR (browser-side)'}</td>
+                              <td className="p-3 font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">{rec.scanTime}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
             </div>
           )}
 
           {/* TAB 3: NOTICES & CRITICAL PARTICIPATION ALERTS */}
           {activeTab === 'notifications' && (
-            <div className="space-y-6">
-              <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div>
-                  <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                    <Bell className="w-5 h-5 text-indigo-700" />
+            <div className="space-y-4 sm:space-y-6">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                    <Bell className="w-5 h-5 text-indigo-700 dark:text-indigo-400 shrink-0" />
                     <span>Notices, Alerts & Academic Communications</span>
                   </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">
+                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
                     Real-time notifications including low participation score alerts, institutional audits, and assignment deadlines.
                   </p>
                 </div>
@@ -1504,10 +1653,10 @@ const MEDIAN_LIMIT = 0.78;
                       key={f.id}
                       type="button"
                       onClick={() => setNoticeFilter(f.id as any)}
-                      className={`px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer ${
+                      className={`px-3 py-2 min-h-[38px] rounded-lg font-medium transition-colors cursor-pointer ${
                         noticeFilter === f.id
                           ? 'bg-indigo-600 text-white shadow-2xs'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
                       }`}
                     >
                       {f.label}
@@ -1532,42 +1681,42 @@ const MEDIAN_LIMIT = 0.78;
                     return (
                       <div
                         key={notice.id}
-                        className={`rounded-xl border p-5 shadow-xs transition-all ${
+                        className={`rounded-xl border p-4 sm:p-5 shadow-xs transition-all ${
                           isPartAlert
-                            ? 'bg-gradient-to-r from-rose-50/90 via-amber-50/50 to-white border-rose-300 ring-1 ring-rose-200'
+                            ? 'bg-gradient-to-r from-rose-50/90 via-amber-50/50 to-white dark:from-rose-950/40 dark:via-amber-950/20 dark:to-slate-900 border-rose-300 dark:border-rose-800 ring-1 ring-rose-200 dark:ring-rose-900/60'
                             : notice.type === 'attendance_warning'
-                            ? 'bg-rose-50/50 border-rose-200'
-                            : 'bg-white border-slate-200'
+                            ? 'bg-rose-50/50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800'
+                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
                         }`}
                       >
                         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                          <div className="space-y-1">
+                          <div className="space-y-1 min-w-0">
                             <div className="flex flex-wrap items-center gap-2">
                               {isPartAlert ? (
                                 <span className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider bg-rose-600 text-white rounded">
                                   Critical Participation Alert
                                 </span>
                               ) : (
-                                <span className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider bg-slate-100 text-slate-700 rounded border border-slate-200">
+                                <span className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded border border-slate-200 dark:border-slate-700">
                                   {notice.type.replace('_', ' ')}
                                 </span>
                               )}
 
                               {targetSubj && (
-                                <span className="text-[11px] font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded">
+                                <span className="text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 px-2 py-0.5 rounded">
                                   {targetSubj.name}
                                 </span>
                               )}
 
-                              <span className="text-xs text-slate-400 font-mono">
+                              <span className="text-xs text-slate-500 dark:text-slate-400 font-mono">
                                 {notice.createdAt}
                               </span>
                             </div>
 
-                            <h4 className="text-sm sm:text-base font-bold text-slate-900 mt-1">
+                            <h4 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 mt-1 break-words">
                               {notice.title}
                             </h4>
-                            <p className="text-xs text-slate-600 leading-relaxed max-w-3xl">
+                            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed max-w-3xl break-words">
                               {notice.content}
                             </p>
                           </div>
@@ -1576,7 +1725,7 @@ const MEDIAN_LIMIT = 0.78;
                             <button
                               type="button"
                               onClick={() => dismissNotice(notice.id)}
-                              className="px-2.5 py-1 text-xs text-slate-500 hover:text-slate-800 hover:bg-slate-100 border border-slate-200 rounded-md cursor-pointer"
+                              className="px-3 py-1.5 min-h-[36px] text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg cursor-pointer transition-colors"
                             >
                               Dismiss
                             </button>
@@ -1585,27 +1734,27 @@ const MEDIAN_LIMIT = 0.78;
 
                         {/* Special Visual Gauge & Recovery Plan for Participation Alerts */}
                         {isPartAlert && (
-                          <div className="mt-4 pt-4 border-t border-rose-200/70 space-y-3">
-                            <div className="bg-white/90 rounded-lg p-3 border border-rose-100 space-y-2">
-                              <div className="flex items-center justify-between text-xs">
-                                <span className="font-semibold text-slate-700">Participation Rubric Standing:</span>
-                                <div className="flex items-center gap-2 font-mono">
-                                  <span className="text-rose-700 font-bold">
+                          <div className="mt-4 pt-4 border-t border-rose-200/70 dark:border-rose-900/60 space-y-3">
+                            <div className="bg-white/90 dark:bg-slate-900/90 rounded-lg p-3 border border-rose-100 dark:border-rose-900/60 space-y-2">
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs">
+                                <span className="font-semibold text-slate-700 dark:text-slate-200">Participation Rubric Standing:</span>
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono">
+                                  <span className="text-rose-700 dark:text-rose-400 font-bold">
                                     {(notice.currentScore ?? 2.41).toFixed(2)} / 5.0 marks ({(((notice.currentScore ?? 2.41) / 5) * 100).toFixed(1)}%)
                                   </span>
-                                  <span className="text-slate-400">·</span>
-                                  <span className="text-slate-600 font-medium">Required: {notice.thresholdPercent ?? 60}% (3.0/5.0)</span>
+                                  <span className="hidden sm:inline text-slate-400">·</span>
+                                  <span className="text-slate-600 dark:text-slate-400 font-medium">Required: {notice.thresholdPercent ?? 60}% (3.0/5.0)</span>
                                 </div>
                               </div>
 
                               {/* Progress bar showing threshold mark */}
-                              <div className="relative w-full h-3 bg-slate-100 rounded-full overflow-hidden">
+                              <div className="relative w-full h-3 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
                                 <div
                                   className="h-full bg-gradient-to-r from-rose-500 to-amber-500 rounded-full transition-all"
                                   style={{ width: `${Math.min(100, Math.max(5, (((notice.currentScore ?? 2.41) / 5) * 100)))}%` }}
                                 />
                                 <div
-                                  className="absolute top-0 bottom-0 w-0.5 bg-slate-900 z-10"
+                                  className="absolute top-0 bottom-0 w-0.5 bg-slate-900 dark:bg-white z-10"
                                   style={{ left: `${notice.thresholdPercent ?? 60}%` }}
                                   title="Critical 60% Threshold"
                                 />
@@ -1615,32 +1764,33 @@ const MEDIAN_LIMIT = 0.78;
                             {/* Recommendations Grid */}
                             {notice.actionRecommendations && notice.actionRecommendations.length > 0 && (
                               <div className="space-y-2">
-                                <span className="text-xs font-bold text-slate-800 uppercase tracking-wide block">
+                                <span className="text-xs font-bold text-slate-800 dark:text-slate-200 uppercase tracking-wide block">
                                   Actionable Engagement Steps to Cross Threshold:
                                 </span>
                                 <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
                                   {notice.actionRecommendations.map((rec, rIdx) => (
-                                    <div
+                                    <button
+                                      type="button"
                                       key={rIdx}
                                       onClick={() => setActiveTab(rec.actionTab)}
-                                      className="p-3 bg-white border border-slate-200 hover:border-indigo-400 rounded-lg shadow-2xs flex flex-col justify-between gap-2 group cursor-pointer transition-all"
+                                      className="w-full text-left p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-indigo-400 dark:hover:border-indigo-500 rounded-lg shadow-2xs flex flex-col justify-between gap-2 group cursor-pointer transition-all"
                                     >
-                                      <div>
-                                        <div className="flex items-center justify-between gap-1">
-                                          <span className="text-xs font-bold text-slate-900 group-hover:text-indigo-600 line-clamp-1">
+                                      <div className="w-full">
+                                        <div className="flex items-center justify-between gap-2">
+                                          <span className="text-xs font-bold text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 line-clamp-1">
                                             {rec.title}
                                           </span>
-                                          <span className="text-[10px] font-bold font-mono px-1.5 py-0.2 bg-emerald-100 text-emerald-800 rounded shrink-0">
+                                          <span className="text-[10px] font-bold font-mono px-1.5 py-0.5 bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 rounded shrink-0">
                                             {rec.potentialGain}
                                           </span>
                                         </div>
-                                        <p className="text-[11px] text-slate-500 mt-1 line-clamp-2">{rec.description}</p>
+                                        <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-1 line-clamp-2">{rec.description}</p>
                                       </div>
-                                      <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-600 pt-1 border-t border-slate-100">
+                                      <div className="w-full flex items-center justify-between text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 pt-1.5 border-t border-slate-100 dark:border-slate-800">
                                         <span>Resolve now</span>
                                         <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
                                       </div>
-                                    </div>
+                                    </button>
                                   ))}
                                 </div>
                               </div>
@@ -1652,9 +1802,9 @@ const MEDIAN_LIMIT = 0.78;
                   })}
 
                 {studentNotices.length === 0 && (
-                  <div className="bg-white border border-slate-200 rounded-xl p-8 text-center text-xs text-slate-500 space-y-2">
-                    <CheckCircle2 className="w-8 h-8 text-emerald-600 mx-auto" />
-                    <p className="font-semibold text-slate-800 text-sm">All Caught Up!</p>
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center text-xs text-slate-500 dark:text-slate-400 space-y-2">
+                    <CheckCircle2 className="w-8 h-8 text-emerald-600 dark:text-emerald-400 mx-auto" />
+                    <p className="font-semibold text-slate-800 dark:text-slate-100 text-sm">All Caught Up!</p>
                     <p>You have no active pending alerts or unread notifications.</p>
                   </div>
                 )}
@@ -1664,63 +1814,63 @@ const MEDIAN_LIMIT = 0.78;
 
           {/* TAB 4: ATTENDANCE & PARTICIPATION RECOVERY PLANNER */}
           {activeTab === 'recovery_planner' && (
-            <div className="space-y-6">
-              <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs">
-                <h3 className="text-base font-bold text-slate-900">Attendance & Participation Recovery Planner</h3>
-                <p className="text-xs text-slate-500 mt-0.5">
+            <div className="space-y-4 sm:space-y-6">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs">
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">Attendance & Participation Recovery Planner</h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
                   Proactive mathematical projection of required consecutive lecture attendance and assignment completion to maintain academic eligibility.
                 </p>
               </div>
 
               {/* Attendance Calculator Card */}
-              <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-4">
-                <h4 className="text-sm font-bold text-slate-800 flex items-center gap-2">
-                  <TrendingUp className="w-4 h-4 text-emerald-600" />
-                  <span>Lecture Attendance Recovery (Institutional 75% Requirement)</span>
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs space-y-4">
+                <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                  <TrendingUp className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span>Lecture Attendance Recovery (Institutional {systemSettings.attendanceThresholdPercent}% Requirement)</span>
                 </h4>
 
                 {(() => {
                   const rec = calculateAttendanceRecovery(overallStats.conducted, overallStats.present, systemSettings.attendanceThresholdPercent);
                   return (
                     <div className="space-y-4">
-                      <div className={`p-4 rounded-xl border text-xs ${rec.meetsThreshold ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-rose-50 border-rose-200 text-rose-900'}`}>
+                      <div className={`p-4 rounded-xl border text-xs ${rec.meetsThreshold ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200' : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-900 dark:text-rose-200'}`}>
                         <div className="font-bold text-sm mb-1">{rec.statusMessage}</div>
-                        <p className="text-slate-600">
+                        <p className="text-slate-700 dark:text-slate-300">
                           Current status: <strong>{overallStats.present}</strong> attended out of <strong>{overallStats.conducted}</strong> conducted ({rec.currentPercentage}%).
                         </p>
                       </div>
 
                       {/* What-if Simulator */}
-                      <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3 text-xs">
-                        <span className="font-bold text-slate-800 block">Attendance What-If Projection Simulator:</span>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div className="p-4 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl space-y-3 text-xs">
+                        <span className="font-bold text-slate-800 dark:text-slate-100 block">Attendance What-If Projection Simulator:</span>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
                           <div>
-                            <label className="text-slate-600 block mb-1">Upcoming Classes to Attend:</label>
+                            <label className="text-slate-700 dark:text-slate-300 font-medium block mb-1.5">Upcoming Classes to Attend:</label>
                             <input
                               type="number"
                               min={0}
                               max={whatIfUpcomingTotal}
                               value={whatIfUpcomingAttended}
                               onChange={e => setWhatIfUpcomingAttended(Number(e.target.value))}
-                              className="w-full p-2 border border-slate-300 rounded-lg bg-white"
+                              className="w-full min-h-[44px] px-3 py-2 text-sm sm:text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                             />
                           </div>
                           <div>
-                            <label className="text-slate-600 block mb-1">Total Upcoming Classes Conducted:</label>
+                            <label className="text-slate-700 dark:text-slate-300 font-medium block mb-1.5">Total Upcoming Classes Conducted:</label>
                             <input
                               type="number"
                               min={1}
                               max={30}
                               value={whatIfUpcomingTotal}
                               onChange={e => setWhatIfUpcomingTotal(Number(e.target.value))}
-                              className="w-full p-2 border border-slate-300 rounded-lg bg-white"
+                              className="w-full min-h-[44px] px-3 py-2 text-sm sm:text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                             />
                           </div>
                         </div>
 
-                        <div className="p-3 bg-white border border-slate-200 rounded-lg flex items-center justify-between">
-                          <span className="text-slate-600 font-medium">Projected New Aggregate Attendance:</span>
-                          <span className="text-base font-bold font-mono text-indigo-700">
+                        <div className="p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-slate-700 dark:text-slate-300 font-medium">Projected New Aggregate Attendance:</span>
+                          <span className="text-base font-bold font-mono text-indigo-700 dark:text-indigo-400">
                             {projectAttendanceScenario(overallStats.conducted, overallStats.present, whatIfUpcomingAttended, whatIfUpcomingTotal)}%
                           </span>
                         </div>
@@ -1731,71 +1881,73 @@ const MEDIAN_LIMIT = 0.78;
               </div>
 
               {/* Participation Score Simulator Card */}
-              <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-4">
-                <h4 className="text-sm font-bold text-slate-800 flex items-center gap-2">
-                  <Award className="w-4 h-4 text-indigo-600" />
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs space-y-4">
+                <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                  <Award className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
                   <span>Participation Score Recovery Simulator (Target: 60% / 3.00 Marks)</span>
                 </h4>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-slate-600 dark:text-slate-400">
                   Simulate how completing pending coding assessments, quizzes, and assignments will raise your provisional participation score.
                 </p>
 
                 {(() => {
                   const studentScore = participationScores.find(p => p.studentId === currentUser.id);
                   const currentP = studentScore?.provisionalScore || 2.41;
-                  const isUnder = currentP < ((systemSettings.lowParticipationThresholdPercent ?? 60) / 100) * 5;
 
                   return (
                     <div className="space-y-4 text-xs">
-                      <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="p-4 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                         <div>
-                          <span className="text-slate-500">Current Score:</span>
-                          <div className="text-2xl font-bold font-mono text-slate-900 mt-0.5">
+                          <span className="text-slate-600 dark:text-slate-400">Current Score:</span>
+                          <div className="text-2xl font-bold font-mono text-slate-900 dark:text-slate-100 mt-0.5">
                             {currentP.toFixed(2)} / 5.00
-                            <span className="text-xs text-slate-500 font-sans ml-2">({((currentP / 5) * 100).toFixed(1)}%)</span>
+                            <span className="text-xs text-slate-500 dark:text-slate-400 font-sans ml-2">({((currentP / 5) * 100).toFixed(1)}%)</span>
                           </div>
                         </div>
-                        <div className="text-right">
-                          <span className="text-slate-500">Institutional Minimum:</span>
-                          <div className="text-sm font-bold text-slate-700">
+                        <div className="text-left sm:text-right">
+                          <span className="text-slate-600 dark:text-slate-400">Institutional Minimum:</span>
+                          <div className="text-sm font-bold text-slate-800 dark:text-slate-200">
                             {systemSettings.lowParticipationThresholdPercent ?? 60}% (3.00 marks)
                           </div>
                         </div>
                       </div>
 
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                        <div
+                        <button
+                          type="button"
                           onClick={() => setActiveTab('coding_tests')}
-                          className="p-3 bg-white border border-slate-200 hover:border-emerald-500 rounded-lg cursor-pointer transition-all space-y-1"
+                          className="w-full text-left p-3.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-emerald-500 dark:hover:border-emerald-500 rounded-lg cursor-pointer transition-all space-y-1.5"
                         >
-                          <div className="flex items-center justify-between">
-                            <span className="font-bold text-slate-800">1. Submit Coding Lab</span>
-                            <span className="px-1.5 py-0.2 bg-emerald-100 text-emerald-800 font-mono font-bold text-[10px] rounded">+1.50 pts</span>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-slate-900 dark:text-slate-100">1. Submit Coding Lab</span>
+                            <span className="px-1.5 py-0.5 bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 font-mono font-bold text-[10px] rounded shrink-0">+1.50 pts</span>
                           </div>
-                          <p className="text-[11px] text-slate-500">Heaviest weight component. Completing 1 coding test restores up to 30% of total score.</p>
-                        </div>
+                          <p className="text-[11px] text-slate-600 dark:text-slate-400">Heaviest weight component. Completing 1 coding test restores up to 30% of total score.</p>
+                        </button>
 
-                        <div
+                        <button
+                          type="button"
                           onClick={() => setActiveTab('quizzes')}
-                          className="p-3 bg-white border border-slate-200 hover:border-emerald-500 rounded-lg cursor-pointer transition-all space-y-1"
+                          className="w-full text-left p-3.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-emerald-500 dark:hover:border-emerald-500 rounded-lg cursor-pointer transition-all space-y-1.5"
                         >
-                          <div className="flex items-center justify-between">
-                            <span className="font-bold text-slate-800">2. Take Pending Quiz</span>
-                            <span className="px-1.5 py-0.2 bg-emerald-100 text-emerald-800 font-mono font-bold text-[10px] rounded">+1.00 pt</span>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-slate-900 dark:text-slate-100">2. Take Pending Quiz</span>
+                            <span className="px-1.5 py-0.5 bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 font-mono font-bold text-[10px] rounded shrink-0">+1.00 pt</span>
                           </div>
-                          <p className="text-[11px] text-slate-500">Answer scheduled multiple-choice questions to boost quiz rating.</p>
-                        </div>
+                          <p className="text-[11px] text-slate-600 dark:text-slate-400">Answer scheduled multiple-choice questions to boost quiz rating.</p>
+                        </button>
 
-                        <div
+                        <button
+                          type="button"
                           onClick={() => setActiveTab('assignments')}
-                          className="p-3 bg-white border border-slate-200 hover:border-emerald-500 rounded-lg cursor-pointer transition-all space-y-1"
+                          className="w-full text-left p-3.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-emerald-500 dark:hover:border-emerald-500 rounded-lg cursor-pointer transition-all space-y-1.5"
                         >
-                          <div className="flex items-center justify-between">
-                            <span className="font-bold text-slate-800">3. Submit Assignment</span>
-                            <span className="px-1.5 py-0.2 bg-emerald-100 text-emerald-800 font-mono font-bold text-[10px] rounded">+1.00 pt</span>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-slate-900 dark:text-slate-100">3. Submit Assignment</span>
+                            <span className="px-1.5 py-0.5 bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 font-mono font-bold text-[10px] rounded shrink-0">+1.00 pt</span>
                           </div>
-                          <p className="text-[11px] text-slate-500">Submit coursework to replace 0 marks on pending assessments.</p>
-                        </div>
+                          <p className="text-[11px] text-slate-600 dark:text-slate-400">Submit coursework to replace 0 marks on pending assessments.</p>
+                        </button>
                       </div>
                     </div>
                   );
@@ -1806,16 +1958,16 @@ const MEDIAN_LIMIT = 0.78;
 
           {/* TAB 5: ASSIGNMENTS & SUBMISSIONS */}
           {activeTab === 'assignments' && (
-            <div className="space-y-6">
-              <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs">
-                <h3 className="text-base font-bold text-slate-900">Assignments & Coursework</h3>
-                <p className="text-xs text-slate-500 mt-0.5">
+            <div className="space-y-4 sm:space-y-6">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs">
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">Assignments & Coursework</h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
                   Complete and submit coursework before deadlines to maintain your assignment score rubric.
                 </p>
               </div>
 
               {asgSubmitSuccess && (
-                <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-xl text-xs font-semibold">
+                <div className="p-3 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 rounded-xl text-xs font-semibold">
                   Assignment submitted successfully!
                 </div>
               )}
@@ -1829,24 +1981,24 @@ const MEDIAN_LIMIT = 0.78;
                     const isSelected = selectedAsgId === asg.id;
 
                     return (
-                      <div key={asg.id} className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-3">
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <span className="text-xs font-semibold px-2 py-0.5 bg-blue-50 text-blue-700 rounded border border-blue-200">
+                      <div key={asg.id} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs space-y-3">
+                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-xs font-semibold px-2 py-0.5 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 rounded border border-blue-200 dark:border-blue-800 shrink-0">
                                 {subj?.name}
                               </span>
-                              <h4 className="text-sm font-bold text-slate-900">{asg.title}</h4>
+                              <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100 break-words">{asg.title}</h4>
                             </div>
-                            <p className="text-xs text-slate-500 mt-1">{asg.description}</p>
+                            <p className="text-xs text-slate-600 dark:text-slate-400 mt-1.5 break-words">{asg.description}</p>
                           </div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 shrink-0">
                             {submission ? (
-                              <span className="px-2.5 py-1 text-xs font-semibold bg-emerald-100 text-emerald-800 rounded-lg">
+                              <span className="px-2.5 py-1 text-xs font-semibold bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 rounded-lg">
                                 Submitted {submission.score ? `· Score: ${submission.score}/${asg.totalMarks}` : ''}
                               </span>
                             ) : (
-                              <span className="px-2.5 py-1 text-xs font-semibold bg-amber-100 text-amber-800 rounded-lg animate-pulse">
+                              <span className="px-2.5 py-1 text-xs font-semibold bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 rounded-lg">
                                 Pending Submission
                               </span>
                             )}
@@ -1854,8 +2006,8 @@ const MEDIAN_LIMIT = 0.78;
                         </div>
 
                         {!submission && (
-                          <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
-                            <span className="text-xs text-slate-400 font-mono">Due: {asg.dueDate}</span>
+                          <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs text-slate-500 dark:text-slate-400 font-mono">Due: {asg.dueDate}</span>
                             <button
                               type="button"
                               onClick={() => {
@@ -1863,7 +2015,7 @@ const MEDIAN_LIMIT = 0.78;
                                 setAsgTextSolution('');
                                 setAsgFileName('');
                               }}
-                              className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                              className="px-3.5 py-2 min-h-[40px] bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg cursor-pointer transition-colors"
                             >
                               {isSelected ? 'Cancel' : 'Submit Solution'}
                             </button>
@@ -1885,30 +2037,30 @@ const MEDIAN_LIMIT = 0.78;
                               setAsgSubmitSuccess(true);
                               setTimeout(() => setAsgSubmitSuccess(false), 3000);
                             }}
-                            className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3 text-xs mt-3"
+                            className="p-3.5 sm:p-4 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl space-y-3 text-xs mt-3"
                           >
                             <div>
-                              <label className="font-semibold text-slate-700 block mb-1">Text Solution / Notes:</label>
+                              <label className="font-semibold text-slate-700 dark:text-slate-200 block mb-1.5">Text Solution / Notes:</label>
                               <textarea
                                 rows={3}
                                 required
                                 value={asgTextSolution}
                                 onChange={e => setAsgTextSolution(e.target.value)}
                                 placeholder="Enter written solution, methodology, or repository link..."
-                                className="w-full p-2.5 border border-slate-300 rounded-lg bg-white"
+                                className="w-full p-2.5 text-sm sm:text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                               />
                             </div>
-                            <div className="flex justify-end gap-2">
+                            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2">
                               <button
                                 type="button"
                                 onClick={() => setSelectedAsgId(null)}
-                                className="px-3 py-1.5 bg-slate-200 text-slate-700 rounded-lg"
+                                className="w-full sm:w-auto px-4 py-2 min-h-[40px] bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 font-medium rounded-lg cursor-pointer"
                               >
                                 Cancel
                               </button>
                               <button
                                 type="submit"
-                                className="px-4 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold rounded-lg cursor-pointer"
+                                className="w-full sm:w-auto px-4 py-2 min-h-[40px] bg-emerald-700 hover:bg-emerald-800 text-white font-semibold rounded-lg cursor-pointer"
                               >
                                 Confirm Submission
                               </button>
@@ -1924,18 +2076,18 @@ const MEDIAN_LIMIT = 0.78;
 
           {/* TAB 6: QUIZZES & ASSESSMENTS */}
           {activeTab === 'quizzes' && (
-            <div className="space-y-6">
-              <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs">
-                <h3 className="text-base font-bold text-slate-900">Quizzes & Live Assessments</h3>
-                <p className="text-xs text-slate-500 mt-0.5">
+            <div className="space-y-4 sm:space-y-6">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs">
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">Quizzes & Live Assessments</h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
                   Attempt scheduled and live quizzes to boost your quiz component of the 5-mark participation rubric.
                 </p>
               </div>
 
               {quizSubmittedScore !== null && (
-                <div className="p-4 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-xl text-xs font-semibold flex items-center justify-between">
+                <div className="p-4 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 rounded-xl text-xs font-semibold flex flex-wrap items-center justify-between gap-2">
                   <span>Quiz successfully submitted! Your score: {quizSubmittedScore} marks logged.</span>
-                  <button onClick={() => setQuizSubmittedScore(null)} className="text-emerald-700 underline">Dismiss</button>
+                  <button type="button" onClick={() => setQuizSubmittedScore(null)} className="text-emerald-700 dark:text-emerald-300 underline cursor-pointer">Dismiss</button>
                 </div>
               )}
 
@@ -1947,22 +2099,22 @@ const MEDIAN_LIMIT = 0.78;
                     const subj = subjects.find(s => s.id === quiz.subjectId);
 
                     return (
-                      <div key={quiz.id} className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-3 flex flex-col justify-between">
+                      <div key={quiz.id} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs space-y-3 flex flex-col justify-between">
                         <div>
-                          <div className="flex items-center justify-between">
-                            <span className="text-xs font-semibold px-2 py-0.5 bg-purple-50 text-purple-700 rounded border border-purple-200">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-semibold px-2 py-0.5 bg-purple-50 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 rounded border border-purple-200 dark:border-purple-800">
                               {subj?.name}
                             </span>
-                            <span className="text-xs text-slate-400 font-mono">
+                            <span className="text-xs text-slate-500 dark:text-slate-400 font-mono">
                               {quiz.durationMinutes} Mins · {quiz.questions.length} Questions
                             </span>
                           </div>
-                          <h4 className="text-sm font-bold text-slate-900 mt-2">{quiz.title}</h4>
+                          <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100 mt-2 break-words">{quiz.title}</h4>
                         </div>
 
-                        <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
+                        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
                           {attempt ? (
-                            <span className="font-semibold text-emerald-700">
+                            <span className="font-semibold text-emerald-700 dark:text-emerald-400">
                               Completed: {attempt.score} / {attempt.maxScore} marks
                             </span>
                           ) : (
@@ -1972,7 +2124,7 @@ const MEDIAN_LIMIT = 0.78;
                                 setActiveQuiz(quiz);
                                 setSelectedQuizAnswers({});
                               }}
-                              className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg cursor-pointer"
+                              className="w-full sm:w-auto px-4 py-2 min-h-[40px] bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg cursor-pointer transition-colors"
                             >
                               Attempt Quiz &rarr;
                             </button>
@@ -1985,31 +2137,38 @@ const MEDIAN_LIMIT = 0.78;
 
               {/* Quiz Taking Modal */}
               {activeQuiz && (
-                <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-                  <div className="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
-                    <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-                      <div>
-                        <h3 className="font-bold text-slate-900 text-base">{activeQuiz.title}</h3>
-                        <p className="text-xs text-slate-500">{activeQuiz.questions.length} Questions · Instant Evaluation</p>
+                <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-center justify-center p-3 sm:p-4">
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-xl w-full p-4 sm:p-6 shadow-2xl space-y-4 max-h-[90dvh] overflow-y-auto">
+                    <div className="flex items-start justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-3">
+                      <div className="min-w-0">
+                        <h3 className="font-bold text-slate-900 dark:text-slate-100 text-base break-words">{activeQuiz.title}</h3>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">{activeQuiz.questions.length} Questions · Instant Evaluation</p>
                       </div>
-                      <button onClick={() => setActiveQuiz(null)} className="text-slate-400 hover:text-slate-700">✕</button>
+                      <button
+                        type="button"
+                        aria-label="Close quiz modal"
+                        onClick={() => setActiveQuiz(null)}
+                        className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white cursor-pointer shrink-0"
+                      >
+                        ✕
+                      </button>
                     </div>
 
                     <div className="space-y-4 text-xs">
                       {activeQuiz.questions.map((q: any, qIdx: number) => (
-                        <div key={q.id} className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
-                          <p className="font-bold text-slate-800">{qIdx + 1}. {q.question}</p>
+                        <div key={q.id} className="p-3 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-lg space-y-2">
+                          <p className="font-bold text-slate-800 dark:text-slate-100 break-words">{qIdx + 1}. {q.question}</p>
                           <div className="space-y-1.5">
                             {q.options.map((opt: string, optIdx: number) => (
-                              <label key={optIdx} className="flex items-center gap-2 p-2 bg-white rounded border border-slate-200 cursor-pointer hover:bg-indigo-50">
+                              <label key={optIdx} className="flex items-center gap-2.5 p-2.5 min-h-[44px] bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-700 cursor-pointer hover:bg-indigo-50 dark:hover:bg-indigo-950/40">
                                 <input
                                   type="radio"
                                   name={`quiz-q-${qIdx}`}
                                   checked={selectedQuizAnswers[qIdx] === optIdx}
                                   onChange={() => setSelectedQuizAnswers(prev => ({ ...prev, [qIdx]: optIdx }))}
-                                  className="text-indigo-600"
+                                  className="text-indigo-600 w-4 h-4 shrink-0"
                                 />
-                                <span className="text-slate-700">{opt}</span>
+                                <span className="text-slate-700 dark:text-slate-200 break-words">{opt}</span>
                               </label>
                             ))}
                           </div>
@@ -2017,11 +2176,11 @@ const MEDIAN_LIMIT = 0.78;
                       ))}
                     </div>
 
-                    <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                    <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                       <button
                         type="button"
                         onClick={() => setActiveQuiz(null)}
-                        className="px-4 py-2 text-xs bg-slate-100 text-slate-600 rounded-lg"
+                        className="w-full sm:w-auto px-4 py-2.5 min-h-[44px] text-xs font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 rounded-lg cursor-pointer"
                       >
                         Cancel
                       </button>
@@ -2045,7 +2204,7 @@ const MEDIAN_LIMIT = 0.78;
                           setQuizSubmittedScore(score);
                           setActiveQuiz(null);
                         }}
-                        className="px-4 py-2 text-xs font-semibold bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg cursor-pointer"
+                        className="w-full sm:w-auto px-4 py-2.5 min-h-[44px] text-xs font-semibold bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg cursor-pointer"
                       >
                         Submit Answers
                       </button>
@@ -2058,18 +2217,18 @@ const MEDIAN_LIMIT = 0.78;
 
           {/* TAB 7: CODING LAB TESTS */}
           {activeTab === 'coding_tests' && (
-            <div className="space-y-6">
-              <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs">
-                <h3 className="text-base font-bold text-slate-900">Coding Lab Practical Tests</h3>
-                <p className="text-xs text-slate-500 mt-0.5">
+            <div className="space-y-4 sm:space-y-6">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs">
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">Coding Lab Practical Tests</h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
                   Complete programming problem statements with automated test case evaluation (weightage: 1.50 marks).
                 </p>
               </div>
 
               {codingResult && (
-                <div className="p-4 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-xl text-xs font-semibold flex items-center justify-between">
+                <div className="p-4 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 rounded-xl text-xs font-semibold flex flex-wrap items-center justify-between gap-2">
                   <span>Code evaluated! Passed {codingResult.passed} / {codingResult.total} automated test cases. Score: {codingResult.score} marks!</span>
-                  <button onClick={() => setCodingResult(null)} className="text-emerald-700 underline">Dismiss</button>
+                  <button type="button" onClick={() => setCodingResult(null)} className="text-emerald-700 dark:text-emerald-300 underline cursor-pointer">Dismiss</button>
                 </div>
               )}
 
@@ -2081,20 +2240,20 @@ const MEDIAN_LIMIT = 0.78;
                     const subj = subjects.find(s => s.id === test.subjectId);
 
                     return (
-                      <div key={test.id} className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-3">
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <span className="text-xs font-semibold px-2 py-0.5 bg-emerald-50 text-emerald-700 rounded border border-emerald-200">
+                      <div key={test.id} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs space-y-3">
+                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-xs font-semibold px-2 py-0.5 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 rounded border border-emerald-200 dark:border-emerald-800 shrink-0">
                                 {subj?.name}
                               </span>
-                              <h4 className="text-sm font-bold text-slate-900">{test.title}</h4>
+                              <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100 break-words">{test.title}</h4>
                             </div>
-                            <p className="text-xs text-slate-500 mt-1">{test.problemStatement}</p>
+                            <p className="text-xs text-slate-600 dark:text-slate-400 mt-1.5 break-words">{test.problemStatement}</p>
                           </div>
-                          <div>
+                          <div className="shrink-0">
                             {submission ? (
-                              <span className="px-2.5 py-1 text-xs font-semibold bg-emerald-100 text-emerald-800 rounded-lg">
+                              <span className="inline-block px-2.5 py-1 text-xs font-semibold bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 rounded-lg">
                                 Passed {submission.passedTests}/{submission.totalTests} Tests
                               </span>
                             ) : (
@@ -2104,7 +2263,7 @@ const MEDIAN_LIMIT = 0.78;
                                   setActiveCodingTest(test);
                                   setUserCodingCode(test.starterCode || '// Write your solution here\n');
                                 }}
-                                className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                                className="w-full sm:w-auto px-4 py-2 min-h-[40px] bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg cursor-pointer transition-colors"
                               >
                                 Open Code Lab &rarr;
                               </button>
@@ -2112,7 +2271,7 @@ const MEDIAN_LIMIT = 0.78;
                           </div>
                         </div>
 
-                        <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+                        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
                           <span>Deadline: {test.deadline}</span>
                           <span>{test.testCases.length} Automated Test Cases</span>
                         </div>
@@ -2123,40 +2282,48 @@ const MEDIAN_LIMIT = 0.78;
 
               {/* Coding Test Modal */}
               {activeCodingTest && (
-                <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-                  <div className="bg-white rounded-2xl max-w-2xl w-full p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
-                    <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-                      <div>
-                        <h3 className="font-bold text-slate-900 text-base">{activeCodingTest.title}</h3>
-                        <p className="text-xs text-slate-500">{activeCodingTest.problemStatement}</p>
+                <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-center justify-center p-3 sm:p-4">
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-2xl w-full p-4 sm:p-6 shadow-2xl space-y-4 max-h-[90dvh] overflow-y-auto">
+                    <div className="flex items-start justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-3">
+                      <div className="min-w-0">
+                        <h3 className="font-bold text-slate-900 dark:text-slate-100 text-base break-words">{activeCodingTest.title}</h3>
+                        <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5 break-words">{activeCodingTest.problemStatement}</p>
                       </div>
-                      <button onClick={() => setActiveCodingTest(null)} className="text-slate-400 hover:text-slate-700">✕</button>
+                      <button
+                        type="button"
+                        aria-label="Close coding lab modal"
+                        onClick={() => setActiveCodingTest(null)}
+                        className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white cursor-pointer shrink-0"
+                      >
+                        ✕
+                      </button>
                     </div>
 
                     <div className="space-y-3 text-xs">
-                      <label className="font-semibold text-slate-800 block">Code Editor:</label>
+                      <label className="font-semibold text-slate-800 dark:text-slate-200 block">Code Editor:</label>
                       <textarea
                         rows={10}
                         value={userCodingCode}
                         onChange={e => setUserCodingCode(e.target.value)}
-                        className="w-full p-3 font-mono text-xs bg-slate-900 text-emerald-400 rounded-xl"
+                        spellCheck={false}
+                        className="w-full p-3 font-mono text-xs bg-slate-950 text-emerald-400 border border-slate-800 rounded-xl overflow-x-auto focus:outline-none focus:ring-2 focus:ring-emerald-500"
                       />
 
-                      <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
-                        <span className="font-bold text-slate-700">Test Cases:</span>
+                      <div className="p-3 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-lg space-y-1.5">
+                        <span className="font-bold text-slate-800 dark:text-slate-200 block">Test Cases:</span>
                         {activeCodingTest.testCases.map((tc: any, idx: number) => (
-                          <div key={idx} className="font-mono text-[11px] text-slate-600">
+                          <div key={idx} className="font-mono text-[11px] text-slate-600 dark:text-slate-300 break-words">
                             • Input: {tc.input} &rarr; Expected: {tc.expectedOutput}
                           </div>
                         ))}
                       </div>
                     </div>
 
-                    <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                    <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                       <button
                         type="button"
                         onClick={() => setActiveCodingTest(null)}
-                        className="px-4 py-2 text-xs bg-slate-100 text-slate-600 rounded-lg"
+                        className="w-full sm:w-auto px-4 py-2.5 min-h-[44px] text-xs font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 rounded-lg cursor-pointer"
                       >
                         Cancel
                       </button>
@@ -2177,7 +2344,7 @@ const MEDIAN_LIMIT = 0.78;
                           setCodingResult({ passed, total, score: 20 });
                           setActiveCodingTest(null);
                         }}
-                        className="px-4 py-2 text-xs font-semibold bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg cursor-pointer"
+                        className="w-full sm:w-auto px-4 py-2.5 min-h-[44px] text-xs font-semibold bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg cursor-pointer"
                       >
                         Run & Submit Solution
                       </button>
@@ -2190,36 +2357,36 @@ const MEDIAN_LIMIT = 0.78;
 
           {/* TAB 8: ENGAGEMENT & RISK SCORE */}
           {activeTab === 'engagement' && (
-            <div className="space-y-6">
-              <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs">
-                <h3 className="text-base font-bold text-slate-900">Engagement & Academic Risk Analysis</h3>
-                <p className="text-xs text-slate-500 mt-0.5">
+            <div className="space-y-4 sm:space-y-6">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs">
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">Engagement & Academic Risk Analysis</h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
                   Multi-signal engagement evaluation combining lecture attendance, assignment timeliness, and coding assessments.
                 </p>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div className="bg-white border border-slate-200 rounded-xl p-4">
-                  <span className="text-xs text-slate-500 font-medium">Engagement Level</span>
-                  <div className="mt-1 text-xl font-bold text-emerald-700">{studentEngagement.level}</div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-xs">
+                  <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">Engagement Level</span>
+                  <div className="mt-1 text-xl font-bold text-emerald-700 dark:text-emerald-400">{studentEngagement.level}</div>
                 </div>
-                <div className="bg-white border border-slate-200 rounded-xl p-4">
-                  <span className="text-xs text-slate-500 font-medium">Trajectory Trend</span>
-                  <div className="mt-1 text-xl font-bold text-indigo-700">{studentEngagement.trend}</div>
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-xs">
+                  <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">Trajectory Trend</span>
+                  <div className="mt-1 text-xl font-bold text-indigo-700 dark:text-indigo-400">{studentEngagement.trend}</div>
                 </div>
-                <div className="bg-white border border-slate-200 rounded-xl p-4">
-                  <span className="text-xs text-slate-500 font-medium">Evaluation Confidence</span>
-                  <div className="mt-1 text-xl font-bold text-slate-900">{studentEngagement.confidence}</div>
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-xs">
+                  <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">Evaluation Confidence</span>
+                  <div className="mt-1 text-xl font-bold text-slate-900 dark:text-slate-100">{studentEngagement.confidence}</div>
                 </div>
               </div>
 
-              <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-3">
-                <h4 className="text-sm font-bold text-slate-800">Plain Language Transparent Rationale:</h4>
-                <ul className="space-y-2 text-xs text-slate-600">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs space-y-3">
+                <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100">Plain Language Transparent Rationale:</h4>
+                <ul className="space-y-2 text-xs text-slate-600 dark:text-slate-300">
                   {studentEngagement.reasons.map((r, i) => (
                     <li key={i} className="flex items-start gap-2">
-                      <span className="text-emerald-600 mt-0.5">•</span>
-                      <span>{r}</span>
+                      <span className="text-emerald-600 dark:text-emerald-400 mt-0.5 shrink-0">•</span>
+                      <span className="break-words">{r}</span>
                     </li>
                   ))}
                 </ul>
@@ -2240,10 +2407,10 @@ const MEDIAN_LIMIT = 0.78;
 
           {/* TAB 9: CLASS PARTICIPATION RUBRIC */}
           {activeTab === 'participation_marks' && (
-            <div className="space-y-6">
-              <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs">
-                <h3 className="text-base font-bold text-slate-900">Class Participation Rubric Breakdown</h3>
-                <p className="text-xs text-slate-500 mt-0.5">
+            <div className="space-y-4 sm:space-y-6">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs">
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">Class Participation Rubric Breakdown</h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
                   Full transparency into your 5-mark participation grade, component weightages, and Not Applicable redistribution.
                 </p>
               </div>
@@ -2256,23 +2423,23 @@ const MEDIAN_LIMIT = 0.78;
                     const isBelow = score.provisionalScore < ((systemSettings.lowParticipationThresholdPercent ?? 60) / 100) * 5;
 
                     return (
-                      <div key={score.id} className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-4">
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-3">
-                          <div>
-                            <span className="text-xs font-semibold px-2 py-0.5 bg-blue-50 text-blue-700 rounded border border-blue-200">
+                      <div key={score.id} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs space-y-4">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-b border-slate-100 dark:border-slate-800 pb-3">
+                          <div className="min-w-0">
+                            <span className="inline-block text-xs font-semibold px-2 py-0.5 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 rounded border border-blue-200 dark:border-blue-800">
                               {subj?.name}
                             </span>
-                            <div className="text-xs text-slate-500 mt-1">
-                              Status: <strong className="text-slate-800">{score.status}</strong>
+                            <div className="text-xs text-slate-600 dark:text-slate-400 mt-1.5 break-words">
+                              Status: <strong className="text-slate-800 dark:text-slate-200">{score.status}</strong>
                               {score.facultyNotes && ` · Notes: "${score.facultyNotes}"`}
                             </div>
                           </div>
-                          <div className="flex items-baseline gap-2">
-                            <span className={`text-2xl font-bold font-mono ${isBelow ? 'text-rose-600' : 'text-indigo-700'}`}>
+                          <div className="flex flex-wrap items-baseline gap-2 shrink-0">
+                            <span className={`text-2xl font-bold font-mono ${isBelow ? 'text-rose-600 dark:text-rose-400' : 'text-indigo-700 dark:text-indigo-400'}`}>
                               {score.provisionalScore.toFixed(2)} / 5.00
                             </span>
                             {isBelow && (
-                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-200">
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950/70 text-rose-800 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
                                 Below {systemSettings.lowParticipationThresholdPercent ?? 60}%
                               </span>
                             )}
@@ -2280,34 +2447,34 @@ const MEDIAN_LIMIT = 0.78;
                         </div>
 
                         {/* Breakdown Grid */}
-                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
-                          <div className="p-2.5 bg-slate-50 rounded-lg">
-                            <span className="text-slate-500">Assignments</span>
-                            <div className="font-bold text-slate-900 font-mono mt-0.5">
+                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2.5 sm:gap-3 text-xs">
+                          <div className="p-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 rounded-lg">
+                            <span className="text-slate-500 dark:text-slate-400">Assignments</span>
+                            <div className="font-bold text-slate-900 dark:text-slate-100 font-mono mt-0.5">
                               {(score.assignmentScoreNormalized * score.effectiveWeights.assignmentWeight).toFixed(2)} / {score.effectiveWeights.assignmentWeight.toFixed(2)}
                             </div>
                           </div>
-                          <div className="p-2.5 bg-slate-50 rounded-lg">
-                            <span className="text-slate-500">Quizzes</span>
-                            <div className="font-bold text-slate-900 font-mono mt-0.5">
+                          <div className="p-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 rounded-lg">
+                            <span className="text-slate-500 dark:text-slate-400">Quizzes</span>
+                            <div className="font-bold text-slate-900 dark:text-slate-100 font-mono mt-0.5">
                               {(score.quizScoreNormalized * score.effectiveWeights.quizWeight).toFixed(2)} / {score.effectiveWeights.quizWeight.toFixed(2)}
                             </div>
                           </div>
-                          <div className="p-2.5 bg-slate-50 rounded-lg">
-                            <span className="text-slate-500">Coding Lab</span>
-                            <div className="font-bold text-slate-900 font-mono mt-0.5">
+                          <div className="p-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 rounded-lg">
+                            <span className="text-slate-500 dark:text-slate-400">Coding Lab</span>
+                            <div className="font-bold text-slate-900 dark:text-slate-100 font-mono mt-0.5">
                               {score.naFlags.coding ? 'N/A' : `${(score.codingScoreNormalized * score.effectiveWeights.codingWeight).toFixed(2)} / ${score.effectiveWeights.codingWeight.toFixed(2)}`}
                             </div>
                           </div>
-                          <div className="p-2.5 bg-slate-50 rounded-lg">
-                            <span className="text-slate-500">Discussion</span>
-                            <div className="font-bold text-slate-900 font-mono mt-0.5">
+                          <div className="p-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 rounded-lg">
+                            <span className="text-slate-500 dark:text-slate-400">Discussion</span>
+                            <div className="font-bold text-slate-900 dark:text-slate-100 font-mono mt-0.5">
                               {(score.discussionScoreNormalized * score.effectiveWeights.discussionWeight).toFixed(2)} / {score.effectiveWeights.discussionWeight.toFixed(2)}
                             </div>
                           </div>
-                          <div className="p-2.5 bg-slate-50 rounded-lg">
-                            <span className="text-slate-500">Consistency</span>
-                            <div className="font-bold text-slate-900 font-mono mt-0.5">
+                          <div className="p-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 rounded-lg col-span-2 sm:col-span-1">
+                            <span className="text-slate-500 dark:text-slate-400">Consistency</span>
+                            <div className="font-bold text-slate-900 dark:text-slate-100 font-mono mt-0.5">
                               {(score.consistencyScoreNormalized * score.effectiveWeights.consistencyWeight).toFixed(2)} / {score.effectiveWeights.consistencyWeight.toFixed(2)}
                             </div>
                           </div>
@@ -2321,16 +2488,16 @@ const MEDIAN_LIMIT = 0.78;
 
           {/* TAB 10: ATTENDANCE CORRECTION REQUESTS */}
           {activeTab === 'correction_request' && (
-            <div className="space-y-6">
-              <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs">
-                <h3 className="text-base font-bold text-slate-900">Attendance Correction Requests</h3>
-                <p className="text-xs text-slate-500 mt-0.5">
+            <div className="space-y-4 sm:space-y-6">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs">
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">Attendance Correction Requests</h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
                   Submit a reasoned correction request if your scan or verification encountered a legitimate technical issue.
                 </p>
               </div>
 
               {corrSubmittedSuccess && (
-                <div className="p-4 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-xl text-xs font-semibold">
+                <div className="p-4 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 rounded-xl text-xs font-semibold">
                   Correction request submitted to faculty!
                 </div>
               )}
@@ -2353,16 +2520,16 @@ const MEDIAN_LIMIT = 0.78;
                   setCorrSubmittedSuccess(true);
                   setTimeout(() => setCorrSubmittedSuccess(false), 3000);
                 }}
-                className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-4 text-xs"
+                className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs space-y-4 text-xs"
               >
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
-                    <label className="font-semibold text-slate-700 block mb-1">Subject:</label>
+                    <label className="font-semibold text-slate-700 dark:text-slate-200 block mb-1.5">Subject:</label>
                     <select
                       value={corrSubjectId}
                       onChange={e => setCorrSubjectId(e.target.value)}
                       required
-                      className="w-full p-2.5 border border-slate-300 rounded-lg bg-white"
+                      className="w-full min-h-[44px] px-3 py-2 text-sm sm:text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     >
                       <option value="">Select subject...</option>
                       {studentSubjects.map(s => (
@@ -2371,96 +2538,145 @@ const MEDIAN_LIMIT = 0.78;
                     </select>
                   </div>
                   <div>
-                    <label className="font-semibold text-slate-700 block mb-1">Date of Class:</label>
+                    <label className="font-semibold text-slate-700 dark:text-slate-200 block mb-1.5">Date of Class:</label>
                     <input
                       type="date"
                       value={corrDate}
                       onChange={e => setCorrDate(e.target.value)}
                       required
-                      className="w-full p-2.5 border border-slate-300 rounded-lg bg-white"
+                      className="w-full min-h-[44px] px-3 py-2 text-sm sm:text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
                   </div>
                 </div>
 
                 <div>
-                  <label className="font-semibold text-slate-700 block mb-1">Detailed Reason for Correction:</label>
+                  <label className="font-semibold text-slate-700 dark:text-slate-200 block mb-1.5">Detailed Reason for Correction:</label>
                   <textarea
                     rows={3}
                     value={corrReason}
                     onChange={e => setCorrReason(e.target.value)}
                     required
                     placeholder="Describe issue (e.g. liveness timeout, camera error, seated desk number)..."
-                    className="w-full p-2.5 border border-slate-300 rounded-lg bg-white"
+                    className="w-full p-3 text-sm sm:text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   />
                 </div>
 
                 <div className="flex justify-end">
                   <button
                     type="submit"
-                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg cursor-pointer"
+                    className="w-full sm:w-auto px-5 py-2.5 min-h-[44px] bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg cursor-pointer transition-colors"
                   >
                     Submit Correction Request
                   </button>
                 </div>
               </form>
 
-              {/* Past Requests Table */}
-              <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-3">
-                <h4 className="font-bold text-slate-800 text-xs">Past Requests History:</h4>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="bg-slate-50 text-slate-600 border-b border-slate-200 font-semibold">
-                      <tr>
-                        <th className="p-2.5">Date</th>
-                        <th className="p-2.5">Subject</th>
-                        <th className="p-2.5">Reason</th>
-                        <th className="p-2.5">Status</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {correctionRequests
-                        .filter(r => r.studentId === currentUser.id)
-                        .map(r => (
-                          <tr key={r.id}>
-                            <td className="p-2.5 font-mono text-slate-500">{r.date}</td>
-                            <td className="p-2.5 font-medium text-slate-900">{r.subjectName}</td>
-                            <td className="p-2.5 text-slate-600">{r.reason}</td>
-                            <td className="p-2.5">
-                              <span className={`px-2 py-0.5 rounded font-semibold text-[10px] ${
-                                r.status === 'Approved' ? 'bg-emerald-100 text-emerald-800' :
-                                r.status === 'Rejected' ? 'bg-rose-100 text-rose-800' :
-                                'bg-amber-100 text-amber-800'
-                              }`}>
-                                {r.status}
-                              </span>
-                            </td>
-                          </tr>
-                        ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
+              {/* Past Requests History */}
+              {(() => {
+                const studentRequests = correctionRequests.filter(r => r.studentId === currentUser.id);
+                return (
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs space-y-3">
+                    <h4 className="font-bold text-slate-800 dark:text-slate-100 text-xs">Past Requests History:</h4>
+
+                    {studentRequests.length === 0 ? (
+                      <p className="text-xs text-slate-500 dark:text-slate-400 py-4 text-center">
+                        No attendance correction requests submitted yet.
+                      </p>
+                    ) : (
+                      <>
+                        {/* Mobile Card List */}
+                        <div className="md:hidden space-y-2.5">
+                          {studentRequests.map(r => (
+                            <div key={r.id} className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/50 space-y-1.5 text-xs">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-semibold text-slate-900 dark:text-slate-100 break-words">{r.subjectName}</span>
+                                <span className={`px-2 py-0.5 rounded font-semibold text-[10px] shrink-0 ${
+                                  r.status === 'Approved' ? 'bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300' :
+                                  r.status === 'Rejected' ? 'bg-rose-100 dark:bg-rose-950/70 text-rose-800 dark:text-rose-300' :
+                                  'bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300'
+                                }`}>
+                                  {r.status}
+                                </span>
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">{r.date}</div>
+                              <p className="text-slate-600 dark:text-slate-300 break-words">{r.reason}</p>
+                            </div>
+                          ))}
+                        </div>
+
+                        {/* Desktop Table */}
+                        <div className="hidden md:block overflow-x-auto">
+                          <table className="w-full text-left text-xs">
+                            <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-700 font-semibold">
+                              <tr>
+                                <th className="p-2.5">Date</th>
+                                <th className="p-2.5">Subject</th>
+                                <th className="p-2.5">Reason</th>
+                                <th className="p-2.5">Status</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                              {studentRequests.map(r => (
+                                <tr key={r.id}>
+                                  <td className="p-2.5 font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">{r.date}</td>
+                                  <td className="p-2.5 font-medium text-slate-900 dark:text-slate-100">{r.subjectName}</td>
+                                  <td className="p-2.5 text-slate-600 dark:text-slate-300">{r.reason}</td>
+                                  <td className="p-2.5">
+                                    <span className={`px-2 py-0.5 rounded font-semibold text-[10px] ${
+                                      r.status === 'Approved' ? 'bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300' :
+                                      r.status === 'Rejected' ? 'bg-rose-100 dark:bg-rose-950/70 text-rose-800 dark:text-rose-300' :
+                                      'bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300'
+                                    }`}>
+                                      {r.status}
+                                    </span>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
+          )}
+
+          {/* TAB 11: SETTINGS & PROFILE */}
+          {activeTab === 'settings' && (
+            <SettingsView
+              currentUser={currentUser}
+              overallStats={overallStats}
+              photoUrl={activePhotoUrl}
+            />
           )}
         </main>
       </div>
 
       {/* REGISTER FACE PHOTO MODAL */}
       {showRegisterPhotoModal && (
-        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <h3 className="font-bold text-slate-900 text-base">Register Face Photo</h3>
-              <button onClick={() => setShowRegisterPhotoModal(false)} className="text-slate-400 hover:text-slate-700">✕</button>
+        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-md w-full p-4 sm:p-6 shadow-2xl space-y-4 max-h-[90dvh] overflow-y-auto">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
+              <h3 className="font-bold text-slate-900 dark:text-slate-100 text-base">Register Face Photo</h3>
+              <button
+                type="button"
+                aria-label="Close register face photo modal"
+                onClick={() => setShowRegisterPhotoModal(false)}
+                className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              >
+                ✕
+              </button>
             </div>
 
-            {regError && <div className="p-3 bg-rose-50 text-rose-900 text-xs rounded-lg">{regError}</div>}
-            {regSuccess && <div className="p-3 bg-emerald-50 text-emerald-900 text-xs rounded-lg">{regSuccess}</div>}
+            {regError && <div className="p-3 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-900 dark:text-rose-200 text-xs rounded-lg">{regError}</div>}
+            {regSuccess && <div className="p-3 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 text-xs rounded-lg">{regSuccess}</div>}
 
             <form onSubmit={handleRegisterFacePhoto} className="space-y-4">
               {regPhotoStep && (
-                <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center gap-2">
-                  <div className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 text-xs font-semibold flex items-center gap-2">
+                  <div className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
                   <span>{regPhotoStep}</span>
                 </div>
               )}
@@ -2475,7 +2691,7 @@ const MEDIAN_LIMIT = 0.78;
                     setRegPreview(URL.createObjectURL(f));
                   }
                 }}
-                className="w-full text-xs border border-slate-300 rounded-lg p-2 bg-slate-50"
+                className="w-full min-h-[44px] text-xs border border-slate-300 dark:border-slate-700 rounded-lg p-2.5 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200"
               />
 
               {regPreview && (
@@ -2489,23 +2705,23 @@ const MEDIAN_LIMIT = 0.78;
                   type="checkbox"
                   checked={regConsentAgreed}
                   onChange={e => setRegConsentAgreed(e.target.checked)}
-                  className="mt-0.5 rounded text-emerald-600"
+                  className="mt-0.5 w-4 h-4 rounded text-emerald-600 shrink-0"
                 />
-                <span className="text-xs text-slate-700">I consent to my photo being used for attendance identity verification.</span>
+                <span className="text-xs text-slate-700 dark:text-slate-300">I consent to my photo being used for attendance identity verification.</span>
               </label>
 
-              <div className="flex justify-end gap-2">
+              <div className="flex flex-col-reverse sm:flex-row justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setShowRegisterPhotoModal(false)}
-                  className="px-4 py-2 text-xs text-slate-600 bg-slate-100 rounded-lg cursor-pointer"
+                  className="w-full sm:w-auto px-4 py-2.5 min-h-[44px] text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-lg cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={isRegistering || !regConsentAgreed}
-                  className="px-4 py-2 text-xs font-semibold text-white bg-emerald-700 disabled:bg-slate-300 rounded-lg cursor-pointer"
+                  className="w-full sm:w-auto px-4 py-2.5 min-h-[44px] text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 dark:disabled:bg-slate-700 rounded-lg cursor-pointer"
                 >
                   {isRegistering ? (regPhotoStep || 'Saving...') : 'Save & Register'}
                 </button>
@@ -2517,14 +2733,21 @@ const MEDIAN_LIMIT = 0.78;
 
       {/* REQUEST PHOTO CHANGE MODAL */}
       {showPhotoChangeModal && (
-        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <h3 className="font-bold text-slate-900 text-base">Request Photo Change</h3>
-              <button onClick={() => setShowPhotoChangeModal(false)} className="text-slate-400 hover:text-slate-700">✕</button>
+        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-md w-full p-4 sm:p-6 shadow-2xl space-y-4 max-h-[90dvh] overflow-y-auto">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
+              <h3 className="font-bold text-slate-900 dark:text-slate-100 text-base">Request Photo Change</h3>
+              <button
+                type="button"
+                aria-label="Close photo change modal"
+                onClick={() => setShowPhotoChangeModal(false)}
+                className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              >
+                ✕
+              </button>
             </div>
             {photoChangeSubmitted ? (
-              <div className="p-4 bg-emerald-50 text-emerald-900 text-xs rounded-lg text-center font-semibold">
+              <div className="p-4 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 text-xs rounded-lg text-center font-semibold">
                 Photo change request submitted successfully to Admin!
               </div>
             ) : (
@@ -2534,12 +2757,69 @@ const MEDIAN_LIMIT = 0.78;
                   value={photoChangeReason}
                   onChange={e => setPhotoChangeReason(e.target.value)}
                   placeholder="Reason for change..."
-                  className="w-full p-3 text-xs border border-slate-300 rounded-lg text-slate-900"
+                  className="w-full p-3 text-sm sm:text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   required
                 />
-                <div className="flex justify-end gap-2">
-                  <button type="submit" className="px-4 py-2 text-xs font-semibold text-white bg-indigo-600 rounded-lg cursor-pointer">
+                <div className="flex flex-col-reverse sm:flex-row justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowPhotoChangeModal(false)}
+                    className="w-full sm:w-auto px-4 py-2.5 min-h-[44px] text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-lg cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button type="submit" className="w-full sm:w-auto px-4 py-2.5 min-h-[44px] text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg cursor-pointer">
                     Submit Request
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* REQUEST REFERENCE PHOTO RESET MODAL */}
+      {showResetRefModal && (
+        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-md w-full p-4 sm:p-6 shadow-2xl space-y-4 max-h-[90dvh] overflow-y-auto">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
+              <h3 className="font-bold text-slate-900 dark:text-slate-100 text-base">Request Reference Reset</h3>
+              <button
+                type="button"
+                aria-label="Close reference reset modal"
+                onClick={() => setShowResetRefModal(false)}
+                className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+            {resetRefSubmitted ? (
+              <div className="p-4 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 text-xs rounded-lg text-center font-semibold">
+                Reference photo reset request submitted to Admin!
+              </div>
+            ) : (
+              <form onSubmit={handleResetRefRequestSubmit} className="space-y-4">
+                <p className="text-xs text-slate-600 dark:text-slate-400">
+                  Explain why your registered biometric reference photo needs to be reset by an administrator.
+                </p>
+                <textarea
+                  rows={3}
+                  value={resetRefReason}
+                  onChange={e => setResetRefReason(e.target.value)}
+                  placeholder="Describe why a reference photo reset is needed..."
+                  className="w-full p-3 text-sm sm:text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  required
+                />
+                <div className="flex flex-col-reverse sm:flex-row justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowResetRefModal(false)}
+                    className="w-full sm:w-auto px-4 py-2.5 min-h-[44px] text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-lg cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button type="submit" className="w-full sm:w-auto px-4 py-2.5 min-h-[44px] text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-lg cursor-pointer">
+                    Submit Reset Request
                   </button>
                 </div>
               </form>
@@ -2550,14 +2830,21 @@ const MEDIAN_LIMIT = 0.78;
 
       {/* TEACHER REVIEW REQUEST MODAL */}
       {showTeacherReviewModal && (
-        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <h3 className="font-bold text-slate-900 text-base">Request Teacher-Assisted Review</h3>
-              <button onClick={() => setShowTeacherReviewModal(false)} className="text-slate-400 hover:text-slate-700">✕</button>
+        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-md w-full p-4 sm:p-6 shadow-2xl space-y-4 max-h-[90dvh] overflow-y-auto">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
+              <h3 className="font-bold text-slate-900 dark:text-slate-100 text-base">Request Teacher-Assisted Review</h3>
+              <button
+                type="button"
+                aria-label="Close teacher review modal"
+                onClick={() => setShowTeacherReviewModal(false)}
+                className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              >
+                ✕
+              </button>
             </div>
             {teacherReviewSubmitted ? (
-              <div className="p-4 bg-emerald-50 text-emerald-900 text-xs rounded-lg text-center font-semibold">
+              <div className="p-4 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 text-xs rounded-lg text-center font-semibold">
                 Review request submitted successfully!
               </div>
             ) : (
@@ -2567,11 +2854,18 @@ const MEDIAN_LIMIT = 0.78;
                   value={teacherReviewReason}
                   onChange={e => setTeacherReviewReason(e.target.value)}
                   placeholder="Describe issue..."
-                  className="w-full p-3 text-xs border border-slate-300 rounded-lg text-slate-900"
+                  className="w-full p-3 text-sm sm:text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
                   required
                 />
-                <div className="flex justify-end gap-2">
-                  <button type="submit" className="px-4 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg cursor-pointer">
+                <div className="flex flex-col-reverse sm:flex-row justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowTeacherReviewModal(false)}
+                    className="w-full sm:w-auto px-4 py-2.5 min-h-[44px] text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-lg cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button type="submit" className="w-full sm:w-auto px-4 py-2.5 min-h-[44px] text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg cursor-pointer">
                     Submit Review Request
                   </button>
                 </div>

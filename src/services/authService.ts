@@ -22,12 +22,14 @@ export async function resolveEmailFromIdentifier(identifier: string): Promise<st
   }
 
   // Common institutional aliases
-  if (trimmed.toLowerCase() === 'admin') {
+  if (trimmed.toLowerCase() === 'admin' || trimmed.toLowerCase() === 'dean') {
     return 'admin@attendly.edu';
   }
 
+  const cleanLower = trimmed.toLowerCase();
+
   try {
-    // 1. Search in users collection by rollNumber
+    // 1. Search in users collection by rollNumber (exact)
     const rollQuery = query(
       collection(db, 'users'),
       where('rollNumber', '==', trimmed),
@@ -35,10 +37,23 @@ export async function resolveEmailFromIdentifier(identifier: string): Promise<st
     );
     const rollSnap = await getDocs(rollQuery);
     if (!rollSnap.empty) {
-      return rollSnap.docs[0].data().email;
+      const data = rollSnap.docs[0].data();
+      if (data.email) return data.email;
     }
 
-    // 2. Search in students collection by studentId
+    // 2. Search in users collection by uppercase rollNumber
+    const rollUpperQuery = query(
+      collection(db, 'users'),
+      where('rollNumber', '==', trimmed.toUpperCase()),
+      limit(1)
+    );
+    const rollUpperSnap = await getDocs(rollUpperQuery);
+    if (!rollUpperSnap.empty) {
+      const data = rollUpperSnap.docs[0].data();
+      if (data.email) return data.email;
+    }
+
+    // 3. Search in students collection by studentId
     const studentQuery = query(
       collection(db, 'students'),
       where('studentId', '==', trimmed),
@@ -46,10 +61,11 @@ export async function resolveEmailFromIdentifier(identifier: string): Promise<st
     );
     const studentSnap = await getDocs(studentQuery);
     if (!studentSnap.empty) {
-      return studentSnap.docs[0].data().email;
+      const data = studentSnap.docs[0].data();
+      if (data.email) return data.email;
     }
 
-    // 3. Search in faculty collection by facultyId
+    // 4. Search in faculty collection by facultyId
     const facultyQuery = query(
       collection(db, 'faculty'),
       where('facultyId', '==', trimmed),
@@ -57,10 +73,11 @@ export async function resolveEmailFromIdentifier(identifier: string): Promise<st
     );
     const facultySnap = await getDocs(facultyQuery);
     if (!facultySnap.empty) {
-      return facultySnap.docs[0].data().email;
+      const data = facultySnap.docs[0].data();
+      if (data.email) return data.email;
     }
 
-    // 4. Search in users collection by employeeId
+    // 5. Search in users collection by employeeId
     const empQuery = query(
       collection(db, 'users'),
       where('employeeId', '==', trimmed),
@@ -68,15 +85,15 @@ export async function resolveEmailFromIdentifier(identifier: string): Promise<st
     );
     const empSnap = await getDocs(empQuery);
     if (!empSnap.empty) {
-      return empSnap.docs[0].data().email;
+      const data = empSnap.docs[0].data();
+      if (data.email) return data.email;
     }
   } catch (error) {
     console.warn('Error querying Firestore for user identifier:', error);
   }
 
   // Fallback to convention
-  const cleanId = trimmed.toLowerCase().replace(/[^a-z0-9]/g, '');
-  return `${cleanId}@student.univ.edu`;
+  return `${cleanLower.replace(/[^a-z0-9]/g, '')}@student.univ.edu`;
 }
 
 /**
