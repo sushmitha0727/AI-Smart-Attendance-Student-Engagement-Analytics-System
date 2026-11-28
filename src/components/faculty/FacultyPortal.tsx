@@ -39,9 +39,25 @@ import {
   Check,
   BookOpen,
   User as UserIcon,
+  Activity,
+  Wifi,
+  WifiOff,
+  RefreshCw,
+  Lock,
+  Phone,
+  MapPin,
+  Search,
+  ChevronDown,
+  ChevronUp,
+  Heart,
+  Mail,
 } from 'lucide-react';
 import { SettingsView } from '../common/SettingsView';
+import { Student360ProfileModal } from './Student360ProfileModal';
+import { ParticipationTrackerView } from './ParticipationTrackerView';
+import { WeeklyTeachingInsights } from './WeeklyTeachingInsights';
 import { AttendanceStatus } from '../../types';
+import { fetchCurrentNetworkContext, NetworkContextInfo } from '../../services/networkService';
 import {
   generateClassRosterCsv,
   generateStudentsCsv,
@@ -110,18 +126,20 @@ export const FacultyPortal: React.FC = () => {
     | 'settings'
   >('dashboard');
 
-  const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
-    return localStorage.getItem('SMART_ATTENDANCE_V3_THEME') === 'dark';
-  });
+  const [selectedProfileStudentId, setSelectedProfileStudentId] = useState<string | null>(null);
+  const [portalToast, setPortalToast] = useState<string | null>(null);
 
-  useEffect(() => {
-    localStorage.setItem('SMART_ATTENDANCE_V3_THEME', isDarkMode ? 'dark' : 'light');
-    if (isDarkMode) {
-      document.documentElement.classList.add('dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-    }
-  }, [isDarkMode]);
+  const showToast = (msg: string) => {
+    setPortalToast(msg);
+    setTimeout(() => {
+      setPortalToast(prev => (prev === msg ? null : prev));
+    }, 3500);
+  };
+
+  const openStudent360 = (studentId?: string) => {
+    if (!studentId) return;
+    setSelectedProfileStudentId(studentId);
+  };
 
   // Filter ONLY subjects & sections assigned to this faculty member!
   const myAssignments = useMemo(() => {
@@ -208,6 +226,37 @@ export const FacultyPortal: React.FC = () => {
   const [newSessPeriod, setNewSessPeriod] = useState(1);
   const [geofenceEnabled, setGeofenceEnabled] = useState(true);
   const [geofenceRadius, setGeofenceRadius] = useState(50);
+  const [wifiRestrictionEnabled, setWifiRestrictionEnabled] = useState(
+    systemSettings.enforceSameWifiByDefault ?? true
+  );
+  const [wifiMatchMode, setWifiMatchMode] = useState<'exact_ip' | 'subnet_24'>(
+    systemSettings.wifiMatchMode || 'exact_ip'
+  );
+  const [wifiNetworkLabel, setWifiNetworkLabel] = useState('Classroom Wi-Fi');
+  const [facultyNetworkInfo, setFacultyNetworkInfo] = useState<NetworkContextInfo | null>(null);
+  const [facultyNetworkLoading, setFacultyNetworkLoading] = useState(false);
+  const [facultyNetworkError, setFacultyNetworkError] = useState<string | null>(null);
+
+  const refreshFacultyNetwork = async () => {
+    setFacultyNetworkLoading(true);
+    setFacultyNetworkError(null);
+    try {
+      const ctx = await fetchCurrentNetworkContext();
+      setFacultyNetworkInfo(ctx);
+      return ctx;
+    } catch (err: any) {
+      setFacultyNetworkError(err?.message || 'Could not detect current Wi-Fi network.');
+      return null;
+    } finally {
+      setFacultyNetworkLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === 'attendance' && !facultyNetworkInfo && !facultyNetworkLoading) {
+      refreshFacultyNetwork();
+    }
+  }, [activeTab]);
 
   // New Assignment Modal
   const [showNewAsgModal, setShowNewAsgModal] = useState(false);
@@ -253,6 +302,8 @@ export const FacultyPortal: React.FC = () => {
     'roster' | 'messages' | 'assignments' | 'coding' | 'uploads' | 'projects' | 'participation'
   >('roster');
   const [selectedClassSectionFilter, setSelectedClassSectionFilter] = useState<string>('all');
+  const [rosterSearchQuery, setRosterSearchQuery] = useState<string>('');
+  const [expandedRosterStudentId, setExpandedRosterStudentId] = useState<string | null>(null);
   const [trendSelectedStudentId, setTrendSelectedStudentId] = useState<string>('');
 
   // Teacher message posting state
@@ -323,6 +374,7 @@ export const FacultyPortal: React.FC = () => {
               { id: 'timetable', label: 'My Timetable', icon: Calendar },
               { id: 'classes', label: 'My Classes', icon: Users, count: classesHandledByCourse.length },
               { id: 'attendance', label: 'Attendance & QR', icon: QrCode, badge: activeSession ? 'ACTIVE' : undefined },
+              { id: 'participation', label: 'Participation Tracker', icon: Activity },
               { id: 'engagement', label: 'Engagement Analytics', icon: Sliders },
               { id: 'alerts', label: `Alerts (${myAlerts.length})`, icon: AlertTriangle, alert: myAlerts.length > 0 },
               { id: 'interventions', label: 'Interventions', icon: HeartHandshake },
@@ -424,6 +476,19 @@ export const FacultyPortal: React.FC = () => {
             </div>
           </div>
 
+          {portalToast && (
+            <div className="px-4 py-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-xs font-semibold text-emerald-800 dark:text-emerald-200 flex items-center justify-between">
+              <span>{portalToast}</span>
+              <button
+                type="button"
+                onClick={() => setPortalToast(null)}
+                className="text-emerald-600 dark:text-emerald-300 hover:underline ml-3 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
       {/* TAB 1: FACULTY DASHBOARD */}
       {activeTab === 'dashboard' && (
         <div className="space-y-6">
@@ -523,6 +588,9 @@ export const FacultyPortal: React.FC = () => {
               })}
             </div>
           </div>
+
+          {/* Weekly Teaching Insights Dashboard Section */}
+          <WeeklyTeachingInsights onOpenStudent360={openStudent360} />
 
           {/* 4-Week Student Participation Score Trends (Recharts Line Graph) */}
           {myStudents.length > 0 && (
@@ -764,7 +832,7 @@ export const FacultyPortal: React.FC = () => {
                     </div>
 
                     {/* Class Workspace Navigation Tabs */}
-                    <div className="flex items-center gap-1 pt-3 overflow-x-auto text-xs">
+                    <div className="flex flex-wrap items-center gap-1.5 pt-3 text-xs">
                       {[
                         { id: 'roster', label: `Students Roster (${selectedClass.totalEnrolled})`, icon: Users },
                         { id: 'messages', label: `Class Announcements (${classNotices.length})`, icon: MessageSquare },
@@ -781,7 +849,7 @@ export const FacultyPortal: React.FC = () => {
                             key={tab.id}
                             type="button"
                             onClick={() => setClassWorkspaceTab(tab.id as any)}
-                            className={`flex items-center gap-1.5 px-3 py-2 rounded-lg font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                            className={`flex items-center gap-1.5 px-2.5 py-2 rounded-lg font-medium whitespace-nowrap transition-colors cursor-pointer ${
                               isCurrent
                                 ? 'bg-blue-600 text-white shadow-xs font-semibold'
                                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
@@ -796,15 +864,38 @@ export const FacultyPortal: React.FC = () => {
                   </div>
 
                   {/* SUB-TAB 1: STUDENTS & ATTENDANCE ROSTER (TABULAR FORM) */}
-                  {classWorkspaceTab === 'roster' && (
+                  {classWorkspaceTab === 'roster' && (() => {
+                    const normalizedSearch = rosterSearchQuery.trim().toLowerCase();
+                    const visibleStudents = normalizedSearch
+                      ? filteredStudents.filter(st =>
+                          st.name.toLowerCase().includes(normalizedSearch) ||
+                          (st.rollNumber || '').toLowerCase().includes(normalizedSearch) ||
+                          (st.email || '').toLowerCase().includes(normalizedSearch) ||
+                          (st.personalEmail || '').toLowerCase().includes(normalizedSearch) ||
+                          (st.phoneNumber || '').toLowerCase().includes(normalizedSearch) ||
+                          (st.fatherName || '').toLowerCase().includes(normalizedSearch) ||
+                          (st.motherName || '').toLowerCase().includes(normalizedSearch) ||
+                          (st.currentAddress || '').toLowerCase().includes(normalizedSearch)
+                        )
+                      : filteredStudents;
+
+                    const goodStandingCount = filteredStudents.filter(st => {
+                      const recs = attendanceRecords.filter(
+                        r => r.studentId === st.id && r.subjectId === selectedClass.subject.id
+                      );
+                      return calculateAttendanceStats(recs).percentage >= systemSettings.attendanceThresholdPercent;
+                    }).length;
+                    const atRiskCount = filteredStudents.length - goodStandingCount;
+
+                    return (
                     <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-4">
                       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
                         <div>
                           <h3 className="font-semibold text-slate-900 text-sm">
-                            Class Students Attendance & Biometric Data
+                            Class Students Attendance, Contact & Biometric Roster
                           </h3>
                           <p className="text-xs text-slate-500 mt-0.5">
-                            Individual attendance records, conducted classes, attended count, percentage, and 1:1 face match consent.
+                            Enrolled student details, attendance counts, face consent, and expandable personal & guardian records.
                           </p>
                         </div>
 
@@ -853,7 +944,7 @@ export const FacultyPortal: React.FC = () => {
                                 selectedClass.subject.name,
                                 selectedClass.subject.code,
                                 selectedClass.sectionNames,
-                                filteredStudents,
+                                visibleStudents,
                                 sections,
                                 attendanceRecords,
                                 systemSettings.attendanceThresholdPercent
@@ -866,8 +957,33 @@ export const FacultyPortal: React.FC = () => {
                             title="Download CSV of this class's enrolled students, roll numbers, and attendance stats"
                           >
                             <Download className="w-3.5 h-3.5" />
-                            <span>Save Class Students CSV ({filteredStudents.length})</span>
+                            <span>Save Class Students CSV ({visibleStudents.length})</span>
                           </button>
+                        </div>
+                      </div>
+
+                      {/* Search & Summary Strip */}
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                        <div className="relative flex-1 max-w-md">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            type="text"
+                            value={rosterSearchQuery}
+                            onChange={e => setRosterSearchQuery(e.target.value)}
+                            placeholder="Search by name, roll no, email, phone, parent, or city..."
+                            className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
+                          />
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
+                          <span className="px-2.5 py-1 rounded-md bg-slate-100 text-slate-700">
+                            Showing {visibleStudents.length} of {filteredStudents.length}
+                          </span>
+                          <span className="px-2.5 py-1 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            {goodStandingCount} Good Standing
+                          </span>
+                          <span className="px-2.5 py-1 rounded-md bg-rose-50 text-rose-700 border border-rose-200">
+                            {atRiskCount} Below {systemSettings.attendanceThresholdPercent}%
+                          </span>
                         </div>
                       </div>
 
@@ -876,119 +992,219 @@ export const FacultyPortal: React.FC = () => {
                         <table className="w-full text-xs text-left">
                           <thead className="bg-slate-50 border-b border-slate-200 text-slate-700 font-semibold">
                             <tr>
-                              <th className="py-2.5 px-3">Student Name</th>
-                              <th className="py-2.5 px-3">Reg No / Roll No</th>
-                              <th className="py-2.5 px-3">Class / Section</th>
-                              <th className="py-2.5 px-3 text-center">Conducted</th>
-                              <th className="py-2.5 px-3 text-center">Attended</th>
-                              <th className="py-2.5 px-3">Attendance %</th>
-                              <th className="py-2.5 px-3">Standing</th>
-                              <th className="py-2.5 px-3">Face Consent</th>
-                              <th className="py-2.5 px-3 text-right">Actions</th>
+                              <th className="py-2.5 px-2.5">Student &amp; Roll No</th>
+                              <th className="py-2.5 px-2">Contact &amp; Profiles</th>
+                              <th className="py-2.5 px-2">Attendance</th>
+                              <th className="py-2.5 px-2">Standing</th>
+                              <th className="py-2.5 px-2">Face</th>
+                              <th className="py-2.5 px-2.5 text-right">Actions</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">
-                            {filteredStudents.length > 0 ? (
-                              filteredStudents.map(st => {
+                            {visibleStudents.length > 0 ? (
+                              visibleStudents.map(st => {
                                 const sec = sections.find(s => s.id === st.sectionId);
                                 const recs = attendanceRecords.filter(
                                   r => r.studentId === st.id && r.subjectId === selectedClass.subject.id
                                 );
                                 const stats = calculateAttendanceStats(recs);
                                 const isUnder = stats.percentage < systemSettings.attendanceThresholdPercent;
+                                const isExpanded = expandedRosterStudentId === st.id;
 
                                 return (
-                                  <tr key={st.id} className="hover:bg-slate-50/80 transition-colors">
-                                    <td className="py-2.5 px-3">
-                                      <div className="flex items-center gap-2.5">
-                                        <img
-                                          src={st.avatarUrl || 'https://images.unsplash.com/photo-1539571696357-5a69c17a67c6?auto=format&fit=crop&w=200&q=80'}
-                                          alt={st.name}
-                                          className="w-7 h-7 rounded-full object-cover ring-1 ring-slate-200"
-                                        />
-                                        <div>
-                                          <div className="font-semibold text-slate-900">{st.name}</div>
-                                          <div className="text-[10px] text-slate-400 font-mono">{st.email}</div>
+                                  <React.Fragment key={st.id}>
+                                    <tr className="hover:bg-slate-50/80 transition-colors">
+                                      <td className="py-2.5 px-2.5">
+                                        <div className="flex items-center gap-2 min-w-0">
+                                          <img
+                                            src={st.avatarUrl || 'https://images.unsplash.com/photo-1539571696357-5a69c17a67c6?auto=format&fit=crop&w=200&q=80'}
+                                            alt={st.name}
+                                            className="w-7 h-7 rounded-full object-cover ring-1 ring-slate-200 shrink-0"
+                                          />
+                                          <div className="min-w-0">
+                                            <div className="flex items-center gap-1.5 flex-wrap">
+                                              <button
+                                                type="button"
+                                                onClick={() => openStudent360(st.id)}
+                                                className="font-semibold text-blue-700 hover:underline text-left cursor-pointer truncate max-w-[140px]"
+                                              >
+                                                {st.name}
+                                              </button>
+                                              <span className="px-1.5 py-0.2 bg-slate-100 text-slate-700 rounded font-mono text-[10px] font-semibold">
+                                                {st.rollNumber}
+                                              </span>
+                                            </div>
+                                            <div className="text-[10px] text-slate-400 font-mono truncate max-w-[205px]">
+                                              {sec?.name} · {st.email}
+                                            </div>
+                                          </div>
                                         </div>
-                                      </div>
-                                    </td>
-                                    <td className="py-2.5 px-3 font-mono font-medium text-slate-700">{st.rollNumber}</td>
-                                    <td className="py-2.5 px-3">
-                                      <span className="px-2 py-0.5 bg-slate-100 text-slate-700 rounded text-[11px] font-medium">
-                                        {sec?.name}
-                                      </span>
-                                    </td>
-                                    <td className="py-2.5 px-3 text-center font-mono text-slate-600 font-medium">
-                                      {stats.conducted}
-                                    </td>
-                                    <td className="py-2.5 px-3 text-center font-mono font-bold text-emerald-700">
-                                      {stats.present}
-                                    </td>
-                                    <td className="py-2.5 px-3">
-                                      <div className="flex items-center gap-2">
-                                        <div className="w-16 h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                                      </td>
+                                      <td className="py-2.5 px-2">
+                                        <div className="space-y-0.5 min-w-0">
+                                          <div className="text-[11px] font-mono text-slate-700 flex items-center gap-1 whitespace-nowrap">
+                                            <Phone className="w-3 h-3 text-emerald-600 shrink-0" />
+                                            <span>{st.phoneNumber || st.alternatePhone || '—'}</span>
+                                          </div>
+                                          {st.personalEmail && (
+                                            <div className="text-[10px] text-slate-500 truncate max-w-[145px]">
+                                              {st.personalEmail}
+                                            </div>
+                                          )}
+                                          <div className="flex items-center gap-2 text-[10px]">
+                                            {st.githubUrl && /^https?:\/\//i.test(st.githubUrl) && (
+                                              <a
+                                                href={st.githubUrl}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="text-blue-700 hover:underline font-medium"
+                                              >
+                                                GitHub
+                                              </a>
+                                            )}
+                                            {st.linkedinUrl && /^https?:\/\//i.test(st.linkedinUrl) && (
+                                              <a
+                                                href={st.linkedinUrl}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="text-blue-700 hover:underline font-medium"
+                                              >
+                                                LinkedIn
+                                              </a>
+                                            )}
+                                          </div>
+                                        </div>
+                                      </td>
+                                      <td className="py-2.5 px-2 whitespace-nowrap">
+                                        <div className="flex items-center gap-1.5">
+                                          <span className={`font-mono font-bold ${isUnder ? 'text-rose-600' : 'text-slate-900'}`}>
+                                            {stats.percentage}%
+                                          </span>
+                                          <span className="text-[11px] font-mono text-slate-500">
+                                            ({stats.present}/{stats.conducted})
+                                          </span>
+                                        </div>
+                                        <div className="w-20 h-1.5 bg-slate-200 rounded-full overflow-hidden mt-1">
                                           <div
                                             className={`h-full rounded-full ${isUnder ? 'bg-rose-500' : 'bg-emerald-600'}`}
                                             style={{ width: `${Math.min(100, stats.percentage)}%` }}
                                           />
                                         </div>
-                                        <span className={`font-mono font-bold ${isUnder ? 'text-rose-600' : 'text-slate-900'}`}>
-                                          {stats.percentage}%
-                                        </span>
-                                      </div>
-                                    </td>
-                                    <td className="py-2.5 px-3">
-                                      <span
-                                        className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
-                                          isUnder
-                                            ? 'bg-rose-100 text-rose-800'
-                                            : 'bg-emerald-100 text-emerald-800'
-                                        }`}
-                                      >
-                                        {isUnder ? 'Below 75% At-Risk' : 'Good Standing'}
-                                      </span>
-                                    </td>
-                                    <td className="py-2.5 px-3">
-                                      {st.faceConsentGiven ? (
-                                        <span className="inline-flex items-center gap-1 text-[10px] text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded font-medium border border-emerald-200">
-                                          <ShieldCheck className="w-3 h-3" /> Consented
-                                        </span>
-                                      ) : (
-                                        <span className="inline-flex items-center gap-1 text-[10px] text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded font-medium border border-amber-200">
-                                          Pending Consent
-                                        </span>
-                                      )}
-                                    </td>
-                                    <td className="py-2.5 px-3 text-right">
-                                      <div className="flex items-center justify-end gap-1.5">
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            setClassWorkspaceTab('participation');
-                                            setPartStudentId(st.id);
-                                          }}
-                                          className="text-xs text-blue-700 hover:text-blue-900 font-medium px-2 py-1 rounded hover:bg-blue-50 cursor-pointer"
+                                      </td>
+                                      <td className="py-2.5 px-2 whitespace-nowrap">
+                                        <span
+                                          className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                                            isUnder
+                                              ? 'bg-rose-100 text-rose-800'
+                                              : 'bg-emerald-100 text-emerald-800'
+                                          }`}
                                         >
-                                          +Points
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            setActiveTab('attendance');
-                                          }}
-                                          className="text-xs text-slate-600 hover:text-slate-900 px-2 py-1 rounded hover:bg-slate-100 cursor-pointer"
-                                        >
-                                          Logs
-                                        </button>
-                                      </div>
-                                    </td>
-                                  </tr>
+                                          {isUnder ? 'Below 75%' : 'Good Standing'}
+                                        </span>
+                                      </td>
+                                      <td className="py-2.5 px-2 whitespace-nowrap">
+                                        {st.faceConsentGiven ? (
+                                          <span className="inline-flex items-center gap-1 text-[10px] text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded font-medium border border-emerald-200">
+                                            <ShieldCheck className="w-3 h-3" /> Consented
+                                          </span>
+                                        ) : (
+                                          <span className="inline-flex items-center gap-1 text-[10px] text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded font-medium border border-amber-200">
+                                            Pending
+                                          </span>
+                                        )}
+                                      </td>
+                                      <td className="py-2.5 px-2.5 text-right whitespace-nowrap">
+                                        <div className="flex items-center justify-end gap-1">
+                                          <button
+                                            type="button"
+                                            aria-expanded={isExpanded}
+                                            onClick={() => setExpandedRosterStudentId(isExpanded ? null : st.id)}
+                                            className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-1 rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 cursor-pointer"
+                                          >
+                                            <span>Details</span>
+                                            {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => openStudent360(st.id)}
+                                            className="text-[11px] text-indigo-700 hover:text-indigo-900 font-semibold px-1.5 py-1 rounded hover:bg-indigo-50 cursor-pointer"
+                                          >
+                                            360°
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setClassWorkspaceTab('participation');
+                                              setPartStudentId(st.id);
+                                            }}
+                                            className="text-[11px] text-blue-700 hover:text-blue-900 font-medium px-1.5 py-1 rounded hover:bg-blue-50 cursor-pointer"
+                                          >
+                                            +Pts
+                                          </button>
+                                        </div>
+                                      </td>
+                                    </tr>
+                                    {isExpanded && (
+                                      <tr className="bg-slate-50/90">
+                                        <td colSpan={6} className="px-4 py-3 border-t border-slate-200">
+                                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-[11px]">
+                                            <div className="bg-white p-2.5 rounded-lg border border-slate-200">
+                                              <div className="text-slate-400 font-medium">Personal & Health</div>
+                                              <div className="mt-1 text-slate-800 font-semibold flex flex-wrap items-center gap-1.5">
+                                                <span>DOB: {st.dateOfBirth || '—'}</span>
+                                                <span>·</span>
+                                                <span>{st.gender || '—'}</span>
+                                                {st.bloodGroup && (
+                                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-rose-50 text-rose-700 font-bold text-[10px]">
+                                                    <Heart className="w-2.5 h-2.5" /> {st.bloodGroup}
+                                                  </span>
+                                                )}
+                                              </div>
+                                            </div>
+                                            <div className="bg-white p-2.5 rounded-lg border border-slate-200">
+                                              <div className="text-slate-400 font-medium">Contact Numbers & Personal Mail</div>
+                                              <div className="mt-1 text-slate-800 font-mono">
+                                                Primary: {st.phoneNumber || '—'} · Alt: {st.alternatePhone || '—'}
+                                              </div>
+                                              <div className="text-slate-600 truncate flex items-center gap-1 mt-0.5">
+                                                <Mail className="w-3 h-3 text-blue-600 shrink-0" />
+                                                <span className="truncate">{st.personalEmail || st.email}</span>
+                                              </div>
+                                            </div>
+                                            <div className="bg-white p-2.5 rounded-lg border border-slate-200">
+                                              <div className="text-slate-400 font-medium">Parents & Emergency Contact</div>
+                                              <div className="mt-1 text-slate-800 font-semibold">
+                                                Father: {st.fatherName || '—'} · Mother: {st.motherName || '—'}
+                                              </div>
+                                              <div className="text-rose-700 font-mono font-semibold mt-0.5">
+                                                Emergency: {st.emergencyContact || '—'}
+                                              </div>
+                                            </div>
+                                            <div className="bg-white p-2.5 rounded-lg border border-slate-200">
+                                              <div className="text-slate-400 font-medium">Address</div>
+                                              <div className="mt-1 text-slate-700 flex items-start gap-1">
+                                                <MapPin className="w-3 h-3 text-emerald-600 shrink-0 mt-0.5" />
+                                                <span className="break-words">{st.currentAddress || '—'}</span>
+                                              </div>
+                                              {st.permanentAddress && st.permanentAddress !== st.currentAddress && (
+                                                <div className="text-slate-500 mt-0.5 break-words">
+                                                  Permanent: {st.permanentAddress}
+                                                </div>
+                                              )}
+                                            </div>
+                                          </div>
+                                        </td>
+                                      </tr>
+                                    )}
+                                  </React.Fragment>
                                 );
                               })
                             ) : (
                               <tr>
-                                <td colSpan={9} className="py-6 text-center text-slate-400 italic">
-                                  No students enrolled in this section selection.
+                                <td colSpan={6} className="py-6 text-center text-slate-400 italic">
+                                  {normalizedSearch
+                                    ? `No enrolled students match "${rosterSearchQuery}".`
+                                    : 'No students enrolled in this section selection.'}
                                 </td>
                               </tr>
                             )}
@@ -996,7 +1212,8 @@ export const FacultyPortal: React.FC = () => {
                         </table>
                       </div>
                     </div>
-                  )}
+                    );
+                  })()}
 
                   {/* SUB-TAB 2: CLASS ANNOUNCEMENTS & TEACHER MESSAGE POSTING */}
                   {classWorkspaceTab === 'messages' && (
@@ -1530,7 +1747,7 @@ export const FacultyPortal: React.FC = () => {
                               facultyNotes: partNotes,
                             });
                             setPartNotes('');
-                            alert('Class participation point logged!');
+                            showToast('Class participation point logged!');
                           }}
                           className="space-y-3"
                         >
@@ -1940,25 +2157,37 @@ export const FacultyPortal: React.FC = () => {
                   subjectName={subjects.find(s => s.id === activeSession.subjectId)?.name || 'Subject'}
                   sectionName={sections.find(s => s.id === activeSession.sectionId)?.name || 'Section'}
                   room={activeSession.room}
+                  wifiRestrictionEnabled={activeSession.wifiRestrictionEnabled}
+                  wifiNetworkLabel={activeSession.wifiNetworkLabel}
+                  facultyNetworkIp={activeSession.facultyNetworkIp}
+                  wifiMatchMode={activeSession.wifiMatchMode}
                   onCloseSession={() => closeAttendanceSession(activeSession.id)}
                 />
               </div>
 
               {/* Live Scanned List */}
               <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs flex flex-col h-[520px]">
-                <div className="pb-3 border-b border-slate-100 flex items-center justify-between">
+                <div className="pb-3 border-b border-slate-100 flex items-center justify-between gap-2">
                   <div>
                     <h3 className="font-semibold text-slate-900 text-sm">Real-Time Scanned Students</h3>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Updated live as students verify face and scan current rotating QR
+                      Updated live as students verify face, Wi-Fi network, and rotating QR
                     </p>
                   </div>
                   {(() => {
                     const scanned = attendanceRecords.filter(r => r.sessionId === activeSession.id && r.status === 'Present');
+                    const blocked = attendanceRecords.filter(r => r.sessionId === activeSession.id && r.suspiciousAttempt);
                     return (
-                      <span className="px-2.5 py-1 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded text-xs font-bold font-mono">
-                        {scanned.length} Present
-                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="px-2.5 py-1 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded text-xs font-bold font-mono">
+                          {scanned.length} Present
+                        </span>
+                        {blocked.length > 0 && (
+                          <span className="px-2 py-1 bg-rose-50 text-rose-700 border border-rose-200 rounded text-xs font-bold font-mono">
+                            {blocked.length} Blocked
+                          </span>
+                        )}
+                      </div>
                     );
                   })()}
                 </div>
@@ -1968,22 +2197,60 @@ export const FacultyPortal: React.FC = () => {
                     .filter(r => r.sessionId === activeSession.id)
                     .map(rec => {
                       const st = users.find(u => u.id === rec.studentId);
+                      const isBlocked = Boolean(rec.suspiciousAttempt || rec.status === 'Absent');
                       return (
-                        <div key={rec.id} className="py-2.5 flex items-center justify-between text-xs">
-                          <div className="flex items-center gap-2.5">
-                            <img src={st?.avatarUrl} alt="" className="w-7 h-7 rounded-full object-cover" />
-                            <div>
-                              <div className="font-semibold text-slate-900">{st?.name}</div>
-                              <span className="text-slate-400 font-mono text-[10px]">{st?.rollNumber}</span>
+                        <div key={rec.id} className="py-2.5 flex items-center justify-between gap-3 text-xs">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <img src={st?.avatarUrl} alt="" className="w-7 h-7 rounded-full object-cover shrink-0" />
+                            <div className="min-w-0">
+                              <button
+                                type="button"
+                                onClick={() => openStudent360(st?.id)}
+                                className="font-semibold text-blue-700 dark:text-blue-400 hover:underline text-left cursor-pointer truncate block"
+                              >
+                                {st?.name}
+                              </button>
+                              <span className="text-slate-400 font-mono text-[10px] block">{st?.rollNumber}</span>
+                              {isBlocked && rec.rejectionReason && (
+                                <span className="text-[10px] text-rose-600 dark:text-rose-400 block mt-0.5 line-clamp-2">
+                                  {rec.rejectionReason}
+                                </span>
+                              )}
                             </div>
                           </div>
 
-                          <div className="text-right">
-                            <span className="text-[10px] px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded font-semibold block">
-                              Face Verified + {activeSession.geofenceEnabled ? `Geofenced (${activeSession.geofenceRadius || 50}m)` : 'QR'}
-                            </span>
-                            <span className="text-[10px] text-emerald-600 font-mono block mt-0.5">
-                              {rec.distanceMeters !== undefined ? `${Math.round(rec.distanceMeters)}m from room center` : 'Location verified'}
+                          <div className="text-right shrink-0">
+                            {isBlocked ? (
+                              <span className="text-[10px] px-2 py-0.5 bg-rose-100 text-rose-800 rounded font-semibold inline-flex items-center gap-1">
+                                {rec.faceMatchLocked ? (
+                                  <>
+                                    <Lock className="w-3 h-3" />
+                                    Blocked ({rec.faceMismatchAttempts || 3}/3 Face Mismatch)
+                                  </>
+                                ) : (
+                                  <>
+                                    <WifiOff className="w-3 h-3" />
+                                    {rec.wifiVerified === false ? 'Blocked (Different Wi-Fi)' : 'Blocked Attempt'}
+                                  </>
+                                )}
+                              </span>
+                            ) : (
+                              <span className="text-[10px] px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded font-semibold block">
+                                Face + QR{rec.wifiVerified ? ' + Same Wi-Fi' : ''}{activeSession.geofenceEnabled ? ` (${activeSession.geofenceRadius || 50}m)` : ''}
+                              </span>
+                            )}
+                            <span
+                              className={`text-[10px] font-mono block mt-0.5 ${
+                                rec.faceMatchLocked ? 'text-rose-600' : 'text-emerald-600'
+                              }`}
+                            >
+                              {rec.faceMatchLocked
+                                ? 'Locked after 3 failed face matches'
+                                : rec.studentNetworkIp
+                                ? `IP ${rec.studentNetworkIp}`
+                                : rec.distanceMeters !== undefined
+                                ? `${Math.round(rec.distanceMeters)}m from room center`
+                                : 'Location verified'}
                             </span>
                             <span className="text-[10px] text-slate-400 font-mono block mt-0.5">
                               {rec.scanTime}
@@ -2004,8 +2271,27 @@ export const FacultyPortal: React.FC = () => {
               </p>
 
               <form
-                onSubmit={e => {
+                onSubmit={async e => {
                   e.preventDefault();
+                  let netInfo = facultyNetworkInfo;
+                  if (wifiRestrictionEnabled && !netInfo?.ip) {
+                    netInfo = await refreshFacultyNetwork();
+                    if (!netInfo?.ip) {
+                      setFacultyNetworkError(
+                        'Unable to detect your Wi-Fi network IP. Please click Refresh Network and try again.'
+                      );
+                      return;
+                    }
+                  }
+
+                  const wifiOpts = {
+                    wifiRestrictionEnabled,
+                    facultyNetworkIp: netInfo?.ip,
+                    facultyNetworkSubnet: netInfo?.subnet,
+                    wifiNetworkLabel: wifiNetworkLabel.trim() || `${newSessRoom || 'Classroom'} Wi-Fi`,
+                    wifiMatchMode,
+                  };
+
                   if (navigator.geolocation && geofenceEnabled) {
                     navigator.geolocation.getCurrentPosition(
                       pos => {
@@ -2017,7 +2303,8 @@ export const FacultyPortal: React.FC = () => {
                           geofenceEnabled,
                           geofenceRadius,
                           pos.coords.latitude,
-                          pos.coords.longitude
+                          pos.coords.longitude,
+                          wifiOpts
                         );
                       },
                       () => {
@@ -2029,7 +2316,8 @@ export const FacultyPortal: React.FC = () => {
                           geofenceEnabled,
                           geofenceRadius,
                           12.9716,
-                          77.5946
+                          77.5946,
+                          wifiOpts
                         );
                       },
                       { timeout: 5000 }
@@ -2043,7 +2331,8 @@ export const FacultyPortal: React.FC = () => {
                       geofenceEnabled,
                       geofenceRadius,
                       12.9716,
-                      77.5946
+                      77.5946,
+                      wifiOpts
                     );
                   }
                 }}
@@ -2102,6 +2391,84 @@ export const FacultyPortal: React.FC = () => {
                   </div>
                 </div>
 
+                {/* Same Wi-Fi Network Lock Configuration */}
+                <div className="p-3.5 bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 rounded-lg space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={wifiRestrictionEnabled}
+                        onChange={e => setWifiRestrictionEnabled(e.target.checked)}
+                        className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                      />
+                      <Wifi className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span>Restrict Attendance to Same Wi-Fi Network</span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => refreshFacultyNetwork()}
+                      disabled={facultyNetworkLoading}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold bg-white dark:bg-slate-800 border border-emerald-200 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 rounded hover:bg-emerald-50 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${facultyNetworkLoading ? 'animate-spin' : ''}`} />
+                      Refresh Network
+                    </button>
+                  </div>
+
+                  {wifiRestrictionEnabled && (
+                    <div className="space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 bg-white dark:bg-slate-900 border border-emerald-200/80 dark:border-emerald-800 rounded text-[11px]">
+                        <span className="text-slate-600 dark:text-slate-300">Detected Classroom Network IP:</span>
+                        <span className="font-mono font-bold text-emerald-700 dark:text-emerald-300">
+                          {facultyNetworkLoading
+                            ? 'Detecting...'
+                            : facultyNetworkInfo?.ip
+                            ? `${facultyNetworkInfo.ip} (${facultyNetworkInfo.subnet})`
+                            : 'Not detected'}
+                        </span>
+                      </div>
+
+                      {facultyNetworkError && (
+                        <div className="p-2 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 rounded text-[11px] text-rose-700 dark:text-rose-300">
+                          {facultyNetworkError}
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="text-[11px] font-medium text-slate-700 dark:text-slate-300 block mb-1">
+                            Wi-Fi Network Label (shown to students)
+                          </label>
+                          <input
+                            type="text"
+                            value={wifiNetworkLabel}
+                            onChange={e => setWifiNetworkLabel(e.target.value)}
+                            placeholder="e.g. Lab 402 Wi-Fi"
+                            className="w-full px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[11px] font-medium text-slate-700 dark:text-slate-300 block mb-1">
+                            Network Match Rule
+                          </label>
+                          <select
+                            value={wifiMatchMode}
+                            onChange={e => setWifiMatchMode(e.target.value as 'exact_ip' | 'subnet_24')}
+                            className="w-full px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900"
+                          >
+                            <option value="exact_ip">Exact Same Wi-Fi Router IP (Strict)</option>
+                            <option value="subnet_24">Same Campus Subnet (/24)</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                        Only students connected to this same Wi-Fi network will be permitted to submit attendance. Requests from mobile data or external networks are automatically blocked on the server.
+                      </p>
+                    </div>
+                  )}
+                </div>
+
                 {/* Geofence Configuration */}
                 <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-3">
                   <div className="flex items-center justify-between">
@@ -2142,7 +2509,7 @@ export const FacultyPortal: React.FC = () => {
                 <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg text-slate-600 text-[11px] space-y-1">
                   <div>• QR Code rotates automatically every 5 seconds.</div>
                   <div>• 15-minute strict countdown window enforces on-time arrival.</div>
-                  <div>• Students must pass random liveness challenge & geofence before scanning.</div>
+                  <div>• Same Wi-Fi network lock blocks off-campus & mobile-data proxy scans.</div>
                 </div>
 
                 <button
@@ -2187,7 +2554,15 @@ export const FacultyPortal: React.FC = () => {
                       return (
                         <tr key={rec.id} className="hover:bg-slate-50">
                           <td className="py-2.5 px-3 font-mono text-slate-600">{rec.date}</td>
-                          <td className="py-2.5 px-3 font-medium text-slate-900">{st?.name}</td>
+                          <td className="py-2.5 px-3 font-medium">
+                            <button
+                              type="button"
+                              onClick={() => openStudent360(st?.id)}
+                              className="font-semibold text-blue-700 dark:text-blue-400 hover:underline text-left cursor-pointer"
+                            >
+                              {st?.name}
+                            </button>
+                          </td>
                           <td className="py-2.5 px-3 text-slate-600">{subj?.name}</td>
                           <td className="py-2.5 px-3">
                             <span
@@ -2789,143 +3164,9 @@ export const FacultyPortal: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 8: CLASS PARTICIPATION */}
+      {/* TAB 8: CLASSROOM PARTICIPATION TRACKER */}
       {activeTab === 'participation' && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            {/* Record New Participation Entry */}
-            <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs">
-              <h3 className="font-bold text-slate-900 text-sm mb-3">Record Class Participation</h3>
-              <form
-                onSubmit={e => {
-                  e.preventDefault();
-                  if (!partStudentId) return;
-                  recordClassParticipation({
-                    studentId: partStudentId,
-                    subjectId: partSubjId,
-                    sectionId: mySections[0]?.id || 'sec-2a',
-                    date: new Date().toISOString().split('T')[0],
-                    category: partCategory,
-                    points: partPoints,
-                    facultyNotes: partNotes,
-                  });
-                  setPartNotes('');
-                }}
-                className="space-y-3 text-xs"
-              >
-                <div>
-                  <label className="font-medium text-slate-700 block mb-1">Student</label>
-                  <select
-                    value={partStudentId}
-                    onChange={e => setPartStudentId(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg"
-                    required
-                  >
-                    <option value="">-- Choose Student --</option>
-                    {myStudents.map(st => (
-                      <option key={st.id} value={st.id}>{st.name} ({st.rollNumber})</option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="font-medium text-slate-700 block mb-1">Subject</label>
-                  <select
-                    value={partSubjId}
-                    onChange={e => setPartSubjId(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg"
-                  >
-                    {mySubjects.map(s => (
-                      <option key={s.id} value={s.id}>{s.name}</option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="font-medium text-slate-700 block mb-1">Participation Category</label>
-                  <select
-                    value={partCategory}
-                    onChange={e => setPartCategory(e.target.value as any)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg"
-                  >
-                    <option value="Question">Insightful Question</option>
-                    <option value="Answer">Answered In-Class Query</option>
-                    <option value="Discussion">Led Peer Discussion</option>
-                    <option value="Activity">Group Activity Lead</option>
-                    <option value="Poll">Class Poll / Debate</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="font-medium text-slate-700 block mb-1">
-                    Points Awarded: {partPoints} / 5
-                  </label>
-                  <input
-                    type="range"
-                    min={1}
-                    max={5}
-                    value={partPoints}
-                    onChange={e => setPartPoints(Number(e.target.value))}
-                    className="w-full accent-blue-600"
-                  />
-                </div>
-
-                <div>
-                  <label className="font-medium text-slate-700 block mb-1">Observation Notes</label>
-                  <textarea
-                    rows={2}
-                    value={partNotes}
-                    onChange={e => setPartNotes(e.target.value)}
-                    placeholder="e.g. Demonstrated strong knowledge on ReentrantLock deadlock avoidance."
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg"
-                    required
-                  />
-                </div>
-
-                <button
-                  type="submit"
-                  className="w-full py-2 bg-blue-700 hover:bg-blue-800 text-white font-semibold rounded-lg shadow-xs cursor-pointer"
-                >
-                  Record Points
-                </button>
-              </form>
-            </div>
-
-            {/* Participation Log Table */}
-            <div className="lg:col-span-2 bg-white border border-slate-200 rounded-xl p-5 shadow-xs">
-              <h3 className="font-bold text-slate-900 text-sm mb-3">Recent Class Participation Log</h3>
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs text-left">
-                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                    <tr>
-                      <th className="py-2.5 px-3">Date</th>
-                      <th className="py-2.5 px-3">Student</th>
-                      <th className="py-2.5 px-3">Category</th>
-                      <th className="py-2.5 px-3">Points</th>
-                      <th className="py-2.5 px-3">Notes</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {classParticipationEntries
-                      .filter(p => myAssignedSubjectIds.includes(p.subjectId))
-                      .map(pe => {
-                        const st = users.find(u => u.id === pe.studentId);
-                        return (
-                          <tr key={pe.id} className="hover:bg-slate-50">
-                            <td className="py-2.5 px-3 font-mono text-slate-500">{pe.date}</td>
-                            <td className="py-2.5 px-3 font-medium text-slate-900">{st?.name}</td>
-                            <td className="py-2.5 px-3 capitalize">{pe.category}</td>
-                            <td className="py-2.5 px-3 font-mono font-bold text-emerald-700">+{pe.points}</td>
-                            <td className="py-2.5 px-3 text-slate-600 max-w-xs truncate">{pe.facultyNotes}</td>
-                          </tr>
-                        );
-                      })}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-        </div>
+        <ParticipationTrackerView onOpenStudent360={openStudent360} />
       )}
 
       {/* TAB 9: ENGAGEMENT ANALYTICS & PARTICIPATION APPROVAL */}
@@ -2950,7 +3191,13 @@ export const FacultyPortal: React.FC = () => {
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                         <div>
                           <div className="flex items-center gap-2">
-                            <span className="font-bold text-sm text-slate-900">{student?.name}</span>
+                            <button
+                              type="button"
+                              onClick={() => openStudent360(student?.id)}
+                              className="font-bold text-sm text-blue-700 dark:text-blue-400 hover:underline text-left cursor-pointer"
+                            >
+                              {student?.name}
+                            </button>
                             <span className="text-xs text-slate-500 font-mono">({student?.rollNumber})</span>
                             <span className="text-[10px] uppercase font-mono px-2 py-0.5 bg-blue-100 text-blue-800 rounded">
                               {subj?.name}
@@ -2989,7 +3236,7 @@ export const FacultyPortal: React.FC = () => {
                                   currentScore: score.provisionalScore,
                                   thresholdPercent: systemSettings.lowParticipationThresholdPercent ?? 60,
                                 });
-                                alert(`Participation nudge notice sent to ${student?.name}!`);
+                                showToast(`Participation nudge notice sent to ${student?.name}!`);
                               }}
                               className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 text-xs font-semibold rounded-lg flex items-center gap-1 cursor-pointer"
                               title="Send direct engagement alert notification to student"
@@ -3158,7 +3405,13 @@ export const FacultyPortal: React.FC = () => {
                     <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
                     <div>
                       <div className="flex items-center gap-2">
-                        <span className="font-bold text-sm text-slate-900">{alt.student.name}</span>
+                        <button
+                          type="button"
+                          onClick={() => openStudent360(alt.student.id)}
+                          className="font-bold text-sm text-blue-700 dark:text-blue-400 hover:underline text-left cursor-pointer"
+                        >
+                          {alt.student.name}
+                        </button>
                         <span className="text-xs text-slate-500 font-mono">({alt.student.rollNumber})</span>
                         <span className="text-[10px] uppercase font-bold text-rose-700 bg-rose-50 px-2 py-0.5 rounded">
                           {alt.subjectName}
@@ -3285,7 +3538,13 @@ export const FacultyPortal: React.FC = () => {
                     <div key={intv.id} className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs space-y-2">
                       <div className="flex items-center justify-between">
                         <div>
-                          <span className="font-bold text-slate-900 text-sm">{intv.studentName}</span>
+                          <button
+                            type="button"
+                            onClick={() => openStudent360(intv.studentId)}
+                            className="font-bold text-blue-700 dark:text-blue-400 hover:underline text-sm text-left cursor-pointer"
+                          >
+                            {intv.studentName}
+                          </button>
                           <span className="text-slate-500 ml-2">Type: <strong>{intv.type}</strong></span>
                         </div>
                         <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">
@@ -3498,7 +3757,15 @@ export const FacultyPortal: React.FC = () => {
                     const partScore = participationScores.find(p => p.studentId === st.id);
                     return (
                       <tr key={st.id} className="hover:bg-slate-50">
-                        <td className="py-2.5 px-3 font-medium text-slate-900">{st.name}</td>
+                        <td className="py-2.5 px-3 font-medium">
+                          <button
+                            type="button"
+                            onClick={() => openStudent360(st.id)}
+                            className="font-semibold text-blue-700 dark:text-blue-400 hover:underline text-left cursor-pointer"
+                          >
+                            {st.name}
+                          </button>
+                        </td>
                         <td className="py-2.5 px-3 font-mono text-slate-500">{st.rollNumber}</td>
                         <td className="py-2.5 px-3 text-slate-600">{sec?.name}</td>
                         <td className="py-2.5 px-3 font-mono font-bold text-slate-900">{stats.percentage}%</td>
@@ -3530,6 +3797,12 @@ export const FacultyPortal: React.FC = () => {
       )}
         </div>
       </div>
+
+      {/* Student 360° Profile Modal */}
+      <Student360ProfileModal
+        studentId={selectedProfileStudentId}
+        onClose={() => setSelectedProfileStudentId(null)}
+      />
     </div>
   );
 };

@@ -13,7 +13,13 @@ import {
   onSnapshot,
   Unsubscribe,
 } from 'firebase/firestore';
-import { db } from '../firebase/config';
+import {
+  db,
+  auth,
+  isFirestoreQuotaError,
+  isFirestoreQuotaCircuitOpen,
+  markFirestoreQuotaExceeded,
+} from '../firebase/config';
 import {
   User,
   Program,
@@ -30,7 +36,11 @@ import {
   QuizAttempt,
   CodingTest,
   CodingSubmission,
+  ClassParticipationEntry,
   ParticipationScore,
+  Intervention,
+  TeacherNote,
+  WeeklyTeachingReport,
   Notice,
   AcademicYear,
   SystemSettings,
@@ -38,10 +48,90 @@ import {
   GroupProject,
 } from '../types';
 
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId: string | undefined;
+    email: string | null | undefined;
+    emailVerified: boolean | undefined;
+    isAnonymous: boolean | undefined;
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): FirestoreErrorInfo {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+    },
+    operationType,
+    path,
+  };
+  if (isFirestoreQuotaError(error)) {
+    markFirestoreQuotaExceeded();
+    return errInfo;
+  }
+  console.warn('Firestore Error:', JSON.stringify(errInfo));
+  return errInfo;
+}
+
+/**
+ * Verifies that a faculty member is authorized to access or update records for a given section.
+ */
+export function isTeacherAuthorizedForSection(
+  facultyId: string,
+  sectionId: string,
+  facultyAssignments: FacultyAssignment[],
+  role?: string
+): boolean {
+  if (role === 'admin') return true;
+  if (!facultyId || !sectionId) return false;
+  return facultyAssignments.some(
+    fa => fa.facultyId === facultyId && fa.sectionId === sectionId
+  );
+}
+
+/**
+ * Strips undefined keys recursively so Firestore setDoc/updateDoc never rejects undefined values.
+ */
+function sanitizeForFirestore<T extends Record<string, any>>(data: T): T {
+  const clean: Record<string, any> = {};
+  Object.entries(data).forEach(([k, v]) => {
+    if (v === undefined) return;
+    if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
+      clean[k] = sanitizeForFirestore(v);
+    } else {
+      clean[k] = v;
+    }
+  });
+  return clean as T;
+}
+
 /**
  * Checks if the Firestore database is currently empty
  */
 export async function isFirestoreEmpty(): Promise<boolean> {
+  if (isFirestoreQuotaCircuitOpen()) {
+    return false;
+  }
   try {
     const studentsSnap = await getDocs(query(collection(db, 'students'), limit(1)));
     if (!studentsSnap.empty) return false;
@@ -51,7 +141,11 @@ export async function isFirestoreEmpty(): Promise<boolean> {
 
     return true;
   } catch (error) {
-    console.error('Error checking if Firestore is empty:', error);
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaExceeded();
+      return false;
+    }
+    console.warn('Firestore empty-check skipped:', error instanceof Error ? error.message : String(error));
     return false;
   }
 }
@@ -346,10 +440,102 @@ export async function saveFacultyToFirestore(facultyData: {
 }
 
 /**
+ * Save or update an attendance session permanently to Cloud Firestore
+ * so students on other devices connected to the same Wi-Fi receive live session metadata.
+ */
+export async function saveAttendanceSessionToFirestore(session: AttendanceSession): Promise<void> {
+  if (isFirestoreQuotaCircuitOpen()) return;
+  try {
+    await setDoc(doc(db, 'attendanceSessions', session.id), sanitizeForFirestore(session), {
+      merge: true,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `attendanceSessions/${session.id}`);
+    if (isFirestoreQuotaError(error)) return;
+    throw error;
+  }
+}
+
+/**
  * Save attendance record permanently to Cloud Firestore
  */
 export async function saveAttendanceRecordToFirestore(record: AttendanceRecord): Promise<void> {
-  await setDoc(doc(db, 'attendanceRecords', record.id), record);
+  if (isFirestoreQuotaCircuitOpen()) return;
+  try {
+    await setDoc(doc(db, 'attendanceRecords', record.id), sanitizeForFirestore(record));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `attendanceRecords/${record.id}`);
+    if (isFirestoreQuotaError(error)) return;
+    throw error;
+  }
+}
+
+/**
+ * Save or update a classroom participation entry permanently in Cloud Firestore
+ */
+export async function saveParticipationEntryToFirestore(
+  entry: ClassParticipationEntry
+): Promise<void> {
+  if (isFirestoreQuotaCircuitOpen()) return;
+  const path = `classParticipationEntries/${entry.id}`;
+  try {
+    await setDoc(doc(db, 'classParticipationEntries', entry.id), sanitizeForFirestore(entry), {
+      merge: true,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+    if (isFirestoreQuotaError(error)) return;
+    throw error;
+  }
+}
+
+/**
+ * Save or update a teacher note permanently in Cloud Firestore
+ */
+export async function saveTeacherNoteToFirestore(note: TeacherNote): Promise<void> {
+  if (isFirestoreQuotaCircuitOpen()) return;
+  const path = `teacherNotes/${note.id}`;
+  try {
+    await setDoc(doc(db, 'teacherNotes', note.id), sanitizeForFirestore(note), { merge: true });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+    if (isFirestoreQuotaError(error)) return;
+    throw error;
+  }
+}
+
+/**
+ * Save or update an intervention record permanently in Cloud Firestore
+ */
+export async function saveInterventionToFirestore(intervention: Intervention): Promise<void> {
+  if (isFirestoreQuotaCircuitOpen()) return;
+  const path = `interventions/${intervention.id}`;
+  try {
+    await setDoc(doc(db, 'interventions', intervention.id), sanitizeForFirestore(intervention), {
+      merge: true,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+    if (isFirestoreQuotaError(error)) return;
+    throw error;
+  }
+}
+
+/**
+ * Save a generated Weekly Teaching Report permanently in Cloud Firestore
+ */
+export async function saveWeeklyReportToFirestore(report: WeeklyTeachingReport): Promise<void> {
+  if (isFirestoreQuotaCircuitOpen()) return;
+  const path = `weeklyTeachingReports/${report.id}`;
+  try {
+    await setDoc(doc(db, 'weeklyTeachingReports', report.id), sanitizeForFirestore(report), {
+      merge: true,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+    if (isFirestoreQuotaError(error)) return;
+    throw error;
+  }
 }
 
 /**
@@ -359,10 +545,13 @@ export function subscribeCollection<T>(
   collectionName: string,
   callback: (items: T[]) => void
 ): Unsubscribe {
+  if (isFirestoreQuotaCircuitOpen()) {
+    return () => {};
+  }
   return onSnapshot(collection(db, collectionName), snapshot => {
-    const items = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as T));
+    const items = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as T));
     callback(items);
   }, error => {
-    console.warn(`Firestore subscription notice for ${collectionName}:`, error.message);
+    handleFirestoreError(error, OperationType.LIST, collectionName);
   });
 }

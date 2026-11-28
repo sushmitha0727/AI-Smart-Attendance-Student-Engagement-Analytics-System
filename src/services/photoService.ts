@@ -1,5 +1,12 @@
-import { doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
-import { db } from '../firebase/config';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
+import {
+  db,
+  isFirestoreQuotaError,
+  isFirestoreQuotaCircuitOpen,
+  markFirestoreQuotaExceeded,
+} from '../firebase/config';
+
+const LOCAL_PHOTO_PREFIX = 'SMART_ATTENDANCE_V3_photo_';
 
 export interface StudentPhotoData {
   dataUrl: string;
@@ -140,12 +147,21 @@ export async function saveStudentPhoto(
 
   const updatedAt = new Date().toISOString();
 
-  // Cache in memory for immediate UI display
+  // Cache in memory and localStorage for immediate UI display & offline/quota resilience
   memoryPhotoCache.set(uid, {
     dataUrl,
     updatedAt,
     consentGiven,
   });
+  try {
+    localStorage.setItem(LOCAL_PHOTO_PREFIX + uid, dataUrl);
+  } catch {
+    // ignore storage quota error
+  }
+
+  if (isFirestoreQuotaCircuitOpen()) {
+    return;
+  }
 
   try {
     // 1. Save to users/{uid}
@@ -174,13 +190,17 @@ export async function saveStudentPhoto(
       { merge: true }
     ).catch(() => {});
   } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaExceeded();
+      return;
+    }
     console.error(`Failed to save student photo in Firestore for student ${uid}:`, error);
     throw error;
   }
 }
 
 /**
- * Reads the student photo from Firestore document users/{uid} or students/{uid}.
+ * Reads the student photo from memory/local cache or Firestore document users/{uid} or students/{uid}.
  * Returns the dataUrl string or null if not found.
  */
 export async function getStudentPhoto(uid: string): Promise<string | null> {
@@ -194,6 +214,25 @@ export async function getStudentPhoto(uid: string): Promise<string | null> {
   // Check in-memory session cache first
   if (memoryPhotoCache.has(uid)) {
     return memoryPhotoCache.get(uid)?.dataUrl || null;
+  }
+
+  // Check localStorage fallback cache
+  try {
+    const cachedLocal = localStorage.getItem(LOCAL_PHOTO_PREFIX + uid);
+    if (cachedLocal) {
+      memoryPhotoCache.set(uid, {
+        dataUrl: cachedLocal,
+        updatedAt: new Date().toISOString(),
+        consentGiven: true,
+      });
+      return cachedLocal;
+    }
+  } catch {
+    // ignore storage access issues
+  }
+
+  if (isFirestoreQuotaCircuitOpen()) {
+    return null;
   }
 
   try {
@@ -229,6 +268,10 @@ export async function getStudentPhoto(uid: string): Promise<string | null> {
 
     return null;
   } catch (error: any) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaExceeded();
+      return null;
+    }
     console.warn(`[photoService] Notice: Could not fetch student photo for student ${uid}:`, error);
     return null;
   }

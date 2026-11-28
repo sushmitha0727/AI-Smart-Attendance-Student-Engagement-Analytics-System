@@ -13,6 +13,10 @@ import {
   evaluateStudentParticipationAlert,
   generateParticipationAlertNotice,
   checkAndGenerateParticipationAlerts,
+  buildStudentSubjectRubricBreakdowns,
+  computeFacePortraitCrop,
+  MAX_FACE_MATCH_ATTEMPTS,
+  evaluateFaceMatchLockout,
 } from './academicCalculations';
 import { AttendanceRecord, AttendanceSession, ParticipationScore, User, Subject, CodingTest, Quiz, Assignment } from '../types';
 
@@ -413,5 +417,396 @@ test('checkAndGenerateParticipationAlerts generates and deduplicates notices', (
 
   assert.equal(subsequentNotices.length, 0);
 });
+
+test('buildStudentSubjectRubricBreakdowns generates breakdown for EVERY enrolled subject with N/A weight redistribution', () => {
+  const student: User = {
+    id: 'stud-test',
+    name: 'Test Student',
+    email: 'test@student.univ.edu',
+    role: 'student',
+    avatarUrl: 'https://example.com/a.jpg',
+    rollNumber: '2024CS01',
+    sectionId: 'sec-2a',
+    semesterId: 'sem-3',
+  };
+
+  const subjCoding: Subject = {
+    id: 'sub-java',
+    code: 'CS301',
+    name: 'Java Programming',
+    programId: 'prog-cse',
+    semesterId: 'sem-3',
+    credits: 4,
+    type: 'Theory+Lab',
+    hasCodingComponent: true,
+    hasLiveQuiz: true,
+  };
+
+  const subjTheory: Subject = {
+    id: 'sub-crypto',
+    code: 'CS304',
+    name: 'Modern Cryptography',
+    programId: 'prog-cse',
+    semesterId: 'sem-3',
+    credits: 4,
+    type: 'Theory',
+    hasCodingComponent: false,
+    hasLiveQuiz: true,
+  };
+
+  const subjProject: Subject = {
+    id: 'sub-proj',
+    code: 'PR201',
+    name: 'Design Project-I',
+    programId: 'prog-cse',
+    semesterId: 'sem-3',
+    credits: 3,
+    type: 'Practical/Lab',
+    hasCodingComponent: false,
+    hasLiveQuiz: false,
+  };
+
+  const storedScores: ParticipationScore[] = [
+    {
+      id: 'ps-stored-java',
+      studentId: 'stud-test',
+      subjectId: 'sub-java',
+      sectionId: 'sec-2a',
+      assignmentScoreNormalized: 0.9,
+      quizScoreNormalized: 1.0,
+      codingScoreNormalized: 0.8,
+      discussionScoreNormalized: 0.8,
+      consistencyScoreNormalized: 1.0,
+      naFlags: {},
+      effectiveWeights: DEFAULT_RUBRIC_WEIGHTS,
+      provisionalScore: 4.4,
+      approvedScore: 4.4,
+      status: 'Approved',
+      lastUpdated: '2026-10-30',
+    },
+  ];
+
+  const attendance: AttendanceRecord[] = [
+    { id: 'r1', sessionId: 's1', studentId: 'stud-test', subjectId: 'sub-crypto', sectionId: 'sec-2a', date: '2026-10-20', status: 'Present', verificationType: 'Face+QR' },
+    { id: 'r2', sessionId: 's2', studentId: 'stud-test', subjectId: 'sub-crypto', sectionId: 'sec-2a', date: '2026-10-21', status: 'Present', verificationType: 'Face+QR' },
+  ];
+
+  const breakdowns = buildStudentSubjectRubricBreakdowns({
+    student,
+    studentSubjects: [subjCoding, subjTheory, subjProject],
+    allSubjects: [subjCoding, subjTheory, subjProject],
+    participationScores: storedScores,
+    attendanceRecords: attendance,
+    assignments: [],
+    assignmentSubmissions: [],
+    quizzes: [],
+    quizAttempts: [],
+    codingTests: [],
+    codingSubmissions: [],
+    classParticipationEntries: [
+      {
+        id: 'cpe-1',
+        studentId: 'stud-test',
+        subjectId: 'sub-crypto',
+        sectionId: 'sec-2a',
+        date: '2026-10-21',
+        category: 'Answer',
+        points: 4,
+        score: 8,
+        facultyNotes: 'Answered cryptography proof question clearly.',
+      },
+    ],
+  });
+
+  // Must produce one breakdown for every enrolled subject
+  assert.equal(breakdowns.length, 3);
+
+  // Stored subject preserves recorded status and score
+  const javaItem = breakdowns.find(b => b.subject.id === 'sub-java')!;
+  assert.equal(javaItem.source, 'recorded');
+  assert.equal(javaItem.status, 'Approved');
+  assert.equal(javaItem.provisionalScore, 4.4);
+
+  // Theory subject marks coding as N/A and redistributes weights to sum to 5.00
+  const cryptoItem = breakdowns.find(b => b.subject.id === 'sub-crypto')!;
+  assert.equal(cryptoItem.source, 'computed');
+  assert.equal(cryptoItem.naFlags.coding, true);
+  assert.equal(cryptoItem.effectiveWeights.codingWeight, 0);
+  const cryptoWeightSum =
+    cryptoItem.effectiveWeights.assignmentWeight +
+    cryptoItem.effectiveWeights.quizWeight +
+    cryptoItem.effectiveWeights.codingWeight +
+    cryptoItem.effectiveWeights.discussionWeight +
+    cryptoItem.effectiveWeights.consistencyWeight;
+  assert.ok(Math.abs(cryptoWeightSum - 5.0) < 0.02);
+  assert.ok(cryptoItem.breakdown.discussion > 0);
+  assert.ok(cryptoItem.breakdown.consistency > 0);
+
+  // Project subject marks both coding and quiz as N/A and redistributes weights to sum to 5.00
+  const projItem = breakdowns.find(b => b.subject.id === 'sub-proj')!;
+  assert.equal(projItem.naFlags.coding, true);
+  assert.equal(projItem.naFlags.quiz, true);
+  const projWeightSum =
+    projItem.effectiveWeights.assignmentWeight +
+    projItem.effectiveWeights.quizWeight +
+    projItem.effectiveWeights.codingWeight +
+    projItem.effectiveWeights.discussionWeight +
+    projItem.effectiveWeights.consistencyWeight;
+  assert.ok(Math.abs(projWeightSum - 5.0) < 0.02);
+});
+
+test('computeFacePortraitCrop frames detected faces inside clamped square bounds', () => {
+  // Centered fallback when no face box is provided
+  const fallback = computeFacePortraitCrop(640, 480, null);
+  assert.equal(fallback.sWidth, 480);
+  assert.equal(fallback.sHeight, 480);
+  assert.equal(fallback.sx, 80);
+  assert.equal(fallback.sy, 0);
+
+  // Face box near top-left edge stays safely clamped inside [0..640, 0..480]
+  const edgeCrop = computeFacePortraitCrop(640, 480, { x: 10, y: 15, width: 120, height: 120 });
+  assert.equal(edgeCrop.sWidth, edgeCrop.sHeight);
+  assert.ok(edgeCrop.sx >= 0 && edgeCrop.sx + edgeCrop.sWidth <= 640);
+  assert.ok(edgeCrop.sy >= 0 && edgeCrop.sy + edgeCrop.sHeight <= 480);
+});
+
+test('validateAttendanceScan enforces Same Wi-Fi network restriction', () => {
+  const now = Date.now();
+  const { token } = generateDynamicQrToken('sess-wifi-1', now);
+
+  const student: User = {
+    id: 'stud-wifi-1',
+    name: 'Aarav Sharma',
+    email: 'aarav@student.univ.edu',
+    role: 'student',
+    avatarUrl: 'https://images.unsplash.com/photo-1?w=100',
+    sectionId: 'sec-2a',
+  };
+
+  const session: AttendanceSession = {
+    id: 'sess-wifi-1',
+    subjectId: 'sub-java',
+    sectionId: 'sec-2a',
+    facultyId: 'fac-ramesh',
+    date: '2026-10-31',
+    period: 1,
+    room: 'Lab 402',
+    scheduledStartTime: '09:00',
+    sessionStartedAt: now - 60_000,
+    windowMinutes: 15,
+    active: true,
+    currentQrToken: token,
+    qrGeneratedAt: now,
+    wifiRestrictionEnabled: true,
+    facultyNetworkIp: '203.0.113.10',
+    facultyNetworkSubnet: '203.0.113.0/24',
+    wifiNetworkLabel: 'Lab 402 Wi-Fi',
+    wifiMatchMode: 'exact_ip',
+  };
+
+  // Same Wi-Fi IP passes
+  const sameWifiRes = validateAttendanceScan({
+    session,
+    student,
+    scannedToken: token,
+    existingRecords: [],
+    currentTimeMs: now,
+    studentNetworkIp: '203.0.113.10',
+    serverWifiVerified: true,
+  });
+  assert.equal(sameWifiRes.isValid, true);
+  assert.equal(sameWifiRes.status, 'ACCEPTED');
+  assert.equal(sameWifiRes.wifiVerified, true);
+
+  // Different Wi-Fi IP is blocked
+  const differentWifiRes = validateAttendanceScan({
+    session,
+    student,
+    scannedToken: token,
+    existingRecords: [],
+    currentTimeMs: now,
+    studentNetworkIp: '198.51.100.55',
+    serverWifiVerified: false,
+    serverWifiReason: 'Different Wi-Fi network detected (198.51.100.55).',
+  });
+  assert.equal(differentWifiRes.isValid, false);
+  assert.equal(differentWifiRes.status, 'SUSPICIOUS');
+  assert.equal(differentWifiRes.wifiVerified, false);
+  assert.match(differentWifiRes.reason || '', /Different Wi-Fi/);
+
+  // Missing student IP fails closed
+  const missingIpRes = validateAttendanceScan({
+    session,
+    student,
+    scannedToken: token,
+    existingRecords: [],
+    currentTimeMs: now,
+  });
+  assert.equal(missingIpRes.isValid, false);
+  assert.equal(missingIpRes.wifiVerified, false);
+});
+
+test('evaluateFaceMatchLockout enforces strict 3-attempt limit and persists across reloads via AttendanceRecord', () => {
+  assert.equal(MAX_FACE_MATCH_ATTEMPTS, 3);
+
+  // 0, 1, 2 attempts -> not locked, remaining counts down accurately
+  const s0 = evaluateFaceMatchLockout({ sessionId: 'sess-1', studentId: 'stud-1', existingRecords: [], recordedAttempts: 0 });
+  assert.equal(s0.isLocked, false);
+  assert.equal(s0.attemptsUsed, 0);
+  assert.equal(s0.attemptsRemaining, 3);
+
+  const s1 = evaluateFaceMatchLockout({ sessionId: 'sess-1', studentId: 'stud-1', existingRecords: [], recordedAttempts: 1 });
+  assert.equal(s1.isLocked, false);
+  assert.equal(s1.attemptsUsed, 1);
+  assert.equal(s1.attemptsRemaining, 2);
+
+  const s2 = evaluateFaceMatchLockout({ sessionId: 'sess-1', studentId: 'stud-1', existingRecords: [], recordedAttempts: 2 });
+  assert.equal(s2.isLocked, false);
+  assert.equal(s2.attemptsUsed, 2);
+  assert.equal(s2.attemptsRemaining, 1);
+
+  // 3rd attempt -> locked
+  const s3 = evaluateFaceMatchLockout({ sessionId: 'sess-1', studentId: 'stud-1', existingRecords: [], recordedAttempts: 3 });
+  assert.equal(s3.isLocked, true);
+  assert.equal(s3.attemptsUsed, 3);
+  assert.equal(s3.attemptsRemaining, 0);
+
+  // Over-limit attempts clamp to 3
+  const s5 = evaluateFaceMatchLockout({ sessionId: 'sess-1', studentId: 'stud-1', existingRecords: [], recordedAttempts: 5 });
+  assert.equal(s5.isLocked, true);
+  assert.equal(s5.attemptsUsed, 3);
+  assert.equal(s5.attemptsRemaining, 0);
+
+  // Persisted locked AttendanceRecord keeps student locked even if local recordedAttempts resets to 0
+  const lockedRec: AttendanceRecord = {
+    id: 'rec-facelock-sess-1-stud-1',
+    sessionId: 'sess-1',
+    studentId: 'stud-1',
+    subjectId: 'sub-java',
+    sectionId: 'sec-2a',
+    date: '2026-11-01',
+    status: 'Absent',
+    verificationType: 'Face+QR',
+    suspiciousAttempt: true,
+    faceMatchLocked: true,
+    faceMismatchAttempts: 3,
+    rejectionReason: 'Attendance locked: Face verification failed 3 of 3 allowed attempts.',
+  };
+  const persisted = evaluateFaceMatchLockout({
+    sessionId: 'sess-1',
+    studentId: 'stud-1',
+    existingRecords: [lockedRec],
+    recordedAttempts: 0,
+  });
+  assert.equal(persisted.isLocked, true);
+  assert.equal(persisted.attemptsUsed, 3);
+  assert.equal(persisted.attemptsRemaining, 0);
+  assert.equal(persisted.lockedRecord?.id, lockedRec.id);
+
+  // Different session is unaffected by lockout in sess-1
+  const otherSession = evaluateFaceMatchLockout({
+    sessionId: 'sess-2',
+    studentId: 'stud-1',
+    existingRecords: [lockedRec],
+    recordedAttempts: 0,
+  });
+  assert.equal(otherSession.isLocked, false);
+  assert.equal(otherSession.attemptsRemaining, 3);
+});
+
+test('validateAttendanceScan blocks attendance after 3 failed face-match attempts even with valid QR and same Wi-Fi', () => {
+  const now = Date.now();
+  const { token } = generateDynamicQrToken('sess-face-lock', now);
+
+  const student: User = {
+    id: 'stud-face-1',
+    name: 'Aarav Sharma',
+    email: 'aarav@student.univ.edu',
+    role: 'student',
+    avatarUrl: 'https://images.unsplash.com/photo-1?w=100',
+    sectionId: 'sec-2a',
+  };
+
+  const session: AttendanceSession = {
+    id: 'sess-face-lock',
+    subjectId: 'sub-java',
+    sectionId: 'sec-2a',
+    facultyId: 'fac-ramesh',
+    date: '2026-11-01',
+    period: 1,
+    room: 'Lab 402',
+    scheduledStartTime: '09:00',
+    sessionStartedAt: now - 30_000,
+    windowMinutes: 15,
+    active: true,
+    currentQrToken: token,
+    qrGeneratedAt: now,
+    wifiRestrictionEnabled: true,
+    facultyNetworkIp: '203.0.113.10',
+    facultyNetworkSubnet: '203.0.113.0/24',
+    wifiNetworkLabel: 'Lab 402 Wi-Fi',
+    wifiMatchMode: 'exact_ip',
+  };
+
+  // Attempt 2 failed previously -> 3rd attempt succeeds, scan is ALLOWED
+  const allowedAfterTwo = validateAttendanceScan({
+    session,
+    student,
+    scannedToken: token,
+    existingRecords: [],
+    currentTimeMs: now,
+    studentNetworkIp: '203.0.113.10',
+    serverWifiVerified: true,
+    faceMismatchAttempts: 2,
+  });
+  assert.equal(allowedAfterTwo.isValid, true);
+  assert.equal(allowedAfterTwo.status, 'ACCEPTED');
+
+  // 3 failed attempts via counter -> BLOCKED
+  const blockedByCount = validateAttendanceScan({
+    session,
+    student,
+    scannedToken: token,
+    existingRecords: [],
+    currentTimeMs: now,
+    studentNetworkIp: '203.0.113.10',
+    serverWifiVerified: true,
+    faceMismatchAttempts: 3,
+  });
+  assert.equal(blockedByCount.isValid, false);
+  assert.equal(blockedByCount.status, 'SUSPICIOUS');
+  assert.match(blockedByCount.reason || '', /3 of 3/);
+
+  // 3 failed attempts via persisted AttendanceRecord -> BLOCKED even when counter is 0
+  const blockedByRecord = validateAttendanceScan({
+    session,
+    student,
+    scannedToken: token,
+    existingRecords: [
+      {
+        id: 'rec-facelock-sess-face-lock-stud-face-1',
+        sessionId: 'sess-face-lock',
+        studentId: 'stud-face-1',
+        subjectId: 'sub-java',
+        sectionId: 'sec-2a',
+        date: '2026-11-01',
+        status: 'Absent',
+        verificationType: 'Face+QR',
+        suspiciousAttempt: true,
+        faceMatchLocked: true,
+        faceMismatchAttempts: 3,
+      },
+    ],
+    currentTimeMs: now,
+    studentNetworkIp: '203.0.113.10',
+    serverWifiVerified: true,
+    faceMismatchAttempts: 0,
+  });
+  assert.equal(blockedByRecord.isValid, false);
+  assert.equal(blockedByRecord.status, 'SUSPICIOUS');
+  assert.match(blockedByRecord.reason || '', /Attendance locked/);
+});
+
+
 
 

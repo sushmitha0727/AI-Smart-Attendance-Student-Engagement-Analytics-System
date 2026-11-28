@@ -7,7 +7,14 @@ import {
 import { initializeApp, deleteApp } from 'firebase/app';
 import { getAuth, createUserWithEmailAndPassword } from 'firebase/auth';
 import { collection, query, where, getDocs, limit } from 'firebase/firestore';
-import { auth, db, firebaseConfig } from '../firebase/config';
+import {
+  auth,
+  db,
+  firebaseConfig,
+  isFirestoreQuotaCircuitOpen,
+  isFirestoreQuotaError,
+  markFirestoreQuotaExceeded,
+} from '../firebase/config';
 import { User, Role } from '../types';
 
 /**
@@ -25,8 +32,15 @@ export async function resolveEmailFromIdentifier(identifier: string): Promise<st
   if (trimmed.toLowerCase() === 'admin' || trimmed.toLowerCase() === 'dean') {
     return 'admin@attendly.edu';
   }
+  if (trimmed.toLowerCase() === 'fac301') {
+    return 'ramesh.kumar@univ.edu';
+  }
 
   const cleanLower = trimmed.toLowerCase();
+
+  if (isFirestoreQuotaCircuitOpen()) {
+    return `${cleanLower.replace(/[^a-z0-9]/g, '')}@student.univ.edu`;
+  }
 
   try {
     // 1. Search in users collection by rollNumber (exact)
@@ -89,7 +103,11 @@ export async function resolveEmailFromIdentifier(identifier: string): Promise<st
       if (data.email) return data.email;
     }
   } catch (error) {
-    console.warn('Error querying Firestore for user identifier:', error);
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaExceeded();
+    } else {
+      console.warn('Error querying Firestore for user identifier:', error);
+    }
   }
 
   // Fallback to convention

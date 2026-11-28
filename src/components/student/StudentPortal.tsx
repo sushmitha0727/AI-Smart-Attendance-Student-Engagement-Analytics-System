@@ -6,6 +6,9 @@ import {
   projectAttendanceScenario,
   evaluateEngagement,
   evaluateStudentParticipationAlert,
+  buildStudentSubjectRubricBreakdowns,
+  computeFacePortraitCrop,
+  MAX_FACE_MATCH_ATTEMPTS,
 } from '../../utils/academicCalculations';
 import {
   CheckCircle2,
@@ -38,21 +41,37 @@ import {
   ExternalLink,
   Filter,
   User as UserIcon,
+  Wifi,
+  WifiOff,
+  Lock,
+  ShieldAlert,
 } from 'lucide-react';
 import { ParticipationTrendChart } from '../common/ParticipationTrendChart';
 import { SettingsView } from '../common/SettingsView';
 import { StudentMobileDrawer, StudentNavItem } from './StudentMobileDrawer';
 import { uploadAssignmentFile, uploadProfileImage } from '../../services/storageService';
 import {
+  fetchCurrentNetworkContext,
+  NetworkContextInfo,
+  verifyStudentWifiOnServer,
+  ServerWifiVerifyResponse,
+} from '../../services/networkService';
+import {
   loadFaceApiModels,
   validateRegistrationPhotoWithTimeout,
   resizeImageToJpeg,
-  computeFaceDescriptor,
+  extractFaceFeatures,
+  extractRegisteredFaceFeatureVariants,
   calculateEAR,
   calculateHeadTurn,
   calculateNod,
   calculateMAR,
 } from '../../utils/faceVerification';
+import {
+  evaluateBiometricFaceMatch,
+  ExtractedFaceFeatures,
+  FeatureComparisonResult,
+} from '../../utils/faceFeatureMatcher';
 import { auth, storage, db } from '../../firebase/config';
 import { ref, getDownloadURL, uploadBytesResumable } from 'firebase/storage';
 import { compressPhoto, saveStudentPhoto, getStudentPhoto } from '../../services/photoService';
@@ -79,6 +98,8 @@ export const StudentPortal: React.FC = () => {
     correctionRequests,
     systemSettings,
     processStudentScan,
+    getFaceMatchStatus,
+    recordFaceMatchFailure,
     submitAssignment,
     submitQuizAttempt,
     submitCodingSolution,
@@ -138,15 +159,15 @@ export const StudentPortal: React.FC = () => {
 
   const activePhotoUrl = cachedPhotoDataUrl || currentUser.registeredFacePhotoUrl || currentUser.avatarUrl;
   const hasRegisteredPhoto = Boolean(currentUser.hasRegisteredPhoto || cachedPhotoDataUrl || currentUser.registeredFacePhotoUrl);
-  const registeredDescriptorRef = useRef<{ url: string; descriptor: Float32Array } | null>(null);
+  const registeredFeaturesRef = useRef<{ url: string; variants: ExtractedFaceFeatures[] } | null>(null);
 
-  // Pre-load face models & pre-compute registered photo descriptor in background for instant matching
+  // Pre-load face models & pre-compute multi-view registered photo features in background for fast, accurate matching
   useEffect(() => {
     let active = true;
     loadFaceApiModels()
       .then(async () => {
         if (!active || !activePhotoUrl) return;
-        if (registeredDescriptorRef.current?.url === activePhotoUrl) return;
+        if (registeredFeaturesRef.current?.url === activePhotoUrl) return;
         try {
           const img = new Image();
           if (!activePhotoUrl.startsWith('data:')) {
@@ -157,9 +178,9 @@ export const StudentPortal: React.FC = () => {
             img.onerror = () => rej();
             img.src = activePhotoUrl;
           });
-          const desc = await computeFaceDescriptor(img, false);
-          if (active && desc) {
-            registeredDescriptorRef.current = { url: activePhotoUrl, descriptor: desc };
+          const variants = await extractRegisteredFaceFeatureVariants(img);
+          if (active && variants.length > 0) {
+            registeredFeaturesRef.current = { url: activePhotoUrl, variants };
           }
         } catch {
           // ignore background prewarm errors
@@ -202,14 +223,25 @@ export const StudentPortal: React.FC = () => {
   const [registeredPhotoError, setRegisteredPhotoError] = useState(false);
   const [registeredPhotoFreshUrl, setRegisteredPhotoFreshUrl] = useState<string | null>(null);
   const [matchAnalysisState, setMatchAnalysisState] = useState<'comparing' | 'match' | 'no_match'>('comparing');
-  const [matchAttemptsCount, setMatchAttemptsCount] = useState(0);
+  const [matchComparisonResult, setMatchComparisonResult] = useState<FeatureComparisonResult | null>(null);
   const liveCaptureCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastLiveFrameCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastLiveSnapshotsRef = useRef<Array<{ matchCanvas: HTMLCanvasElement; dataUrl: string }>>([]);
+  const lastDetectedFaceBoxRef = useRef<{ x: number; y: number; width: number; height: number } | null>(null);
   const [liveCaptureDataUrl, setLiveCaptureDataUrl] = useState<string | null>(null);
+  const [rubricSubjectFilter, setRubricSubjectFilter] = useState<string>('all');
 
   // Step 4 QR Scanner State
   const [verificationVerifiedAt, setVerificationVerifiedAt] = useState<number | null>(null);
   const [scanResult, setScanResult] = useState<{ success: boolean; message: string } | null>(null);
   const [manualTokenInput, setManualTokenInput] = useState('');
+  const [wifiStatusBySession, setWifiStatusBySession] = useState<
+    Record<string, ServerWifiVerifyResponse | undefined>
+  >({});
+  const [studentNetworkInfo, setStudentNetworkInfo] = useState<NetworkContextInfo | null>(null);
+  const [wifiChecking, setWifiChecking] = useState(false);
+  const [wifiCheckError, setWifiCheckError] = useState<string | null>(null);
+  const [submittingScanSessionId, setSubmittingScanSessionId] = useState<string | null>(null);
 
   // Teacher Review Request State
   const [showTeacherReviewModal, setShowTeacherReviewModal] = useState(false);
@@ -235,8 +267,44 @@ export const StudentPortal: React.FC = () => {
   const studentSection = sections.find(s => s.id === currentUser.sectionId);
 
   const studentSubjects = useMemo(() => {
-    return subjects.filter(s => s.semesterId === currentUser.semesterId);
-  }, [subjects, currentUser.semesterId]);
+    const resolvedSemesterId = currentUser.semesterId || studentSection?.semesterId;
+    const matched = resolvedSemesterId
+      ? subjects.filter(s => s.semesterId === resolvedSemesterId)
+      : [];
+    return matched.length > 0 ? matched : subjects;
+  }, [subjects, currentUser.semesterId, studentSection?.semesterId]);
+
+  const subjectRubricBreakdowns = useMemo(() => {
+    return buildStudentSubjectRubricBreakdowns({
+      student: currentUser,
+      studentSubjects,
+      allSubjects: subjects,
+      participationScores,
+      attendanceRecords,
+      assignments,
+      assignmentSubmissions,
+      quizzes,
+      quizAttempts,
+      codingTests,
+      codingSubmissions,
+      classParticipationEntries,
+      baseRubric: systemSettings.rubricWeights,
+    });
+  }, [
+    currentUser,
+    studentSubjects,
+    subjects,
+    participationScores,
+    attendanceRecords,
+    assignments,
+    assignmentSubmissions,
+    quizzes,
+    quizAttempts,
+    codingTests,
+    codingSubmissions,
+    classParticipationEntries,
+    systemSettings.rubricWeights,
+  ]);
 
   const studentRecords = useMemo(() => {
     return attendanceRecords.filter(r => r.studentId === currentUser.id);
@@ -350,6 +418,55 @@ export const StudentPortal: React.FC = () => {
   const activeSectionSessions = attendanceSessions.filter(
     s => s.active && s.sectionId === currentUser.sectionId
   );
+
+  const primaryActiveSessionId = activeSectionSessions[0]?.id;
+  const faceMatchStatus = getFaceMatchStatus(currentUser.id, primaryActiveSessionId);
+
+  const checkActiveSessionsWifi = async () => {
+    setWifiChecking(true);
+    setWifiCheckError(null);
+    try {
+      const ctx = await fetchCurrentNetworkContext();
+      setStudentNetworkInfo(ctx);
+      if (activeSectionSessions.length > 0) {
+        const results = await Promise.all(
+          activeSectionSessions.map(async sess => {
+            const verdict = await verifyStudentWifiOnServer({
+              wifiRestrictionEnabled: Boolean(sess.wifiRestrictionEnabled),
+              facultyIp: sess.facultyNetworkIp,
+              facultySubnet: sess.facultyNetworkSubnet,
+              matchMode: sess.wifiMatchMode || 'exact_ip',
+              allowedCidrs: systemSettings.allowedCampusWifiCidrs,
+              wifiNetworkLabel: sess.wifiNetworkLabel,
+            });
+            return [sess.id, verdict] as const;
+          })
+        );
+        const nextMap: Record<string, ServerWifiVerifyResponse> = {};
+        results.forEach(([id, verdict]) => {
+          nextMap[id] = verdict;
+        });
+        setWifiStatusBySession(nextMap);
+      }
+    } catch (err: any) {
+      setWifiCheckError(err?.message || 'Unable to verify Wi-Fi network connection right now.');
+    } finally {
+      setWifiChecking(false);
+    }
+  };
+
+  const activeSessionWifiDeps = activeSectionSessions
+    .map(
+      s =>
+        `${s.id}:${s.wifiRestrictionEnabled ? 1 : 0}:${s.facultyNetworkIp || ''}:${s.wifiMatchMode || ''}`
+    )
+    .join('|');
+
+  useEffect(() => {
+    if (activeTab === 'scan_attendance') {
+      checkActiveSessionsWifi();
+    }
+  }, [activeTab, activeSessionWifiDeps]);
 
   const stopCamera = () => {
     if (mediaStreamRef.current) {
@@ -575,25 +692,95 @@ export const StudentPortal: React.FC = () => {
     }
   };
 
+  // Guarantee active MediaStream attaches to <video> if getUserMedia resolved before mount
+  useEffect(() => {
+    if (
+      cameraActive &&
+      (scanStep === 'challenge' || scanStep === 'scanner') &&
+      videoRef.current &&
+      mediaStreamRef.current &&
+      videoRef.current.srcObject !== mediaStreamRef.current
+    ) {
+      videoRef.current.srcObject = mediaStreamRef.current;
+      videoRef.current.play().catch(() => {});
+    }
+  }, [cameraActive, scanStep]);
+
+  // Capture a crisp, face-centered portrait dataUrl + matching canvas directly from a live video frame
+  const captureLiveFrameSnapshot = (
+    video: HTMLVideoElement | null,
+    faceBox?: { x: number; y: number; width: number; height: number } | null
+  ): { matchCanvas: HTMLCanvasElement; dataUrl: string } | null => {
+    if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+      return null;
+    }
+
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+
+    // 1. High-resolution full-frame canvas (up to 640px) for SSD MobileNet + 68-pt + 128-D feature extraction
+    const matchCanvas = document.createElement('canvas');
+    const targetW = Math.min(vw, 640);
+    const targetH = Math.max(1, Math.round((targetW / vw) * vh));
+    matchCanvas.width = targetW;
+    matchCanvas.height = targetH;
+    const matchCtx = matchCanvas.getContext('2d', { willReadFrequently: true });
+    if (!matchCtx) return null;
+    matchCtx.drawImage(video, 0, 0, targetW, targetH);
+
+    // 2. Square portrait canvas framed around the detected face so it renders clearly inside the circle
+    const crop = computeFacePortraitCrop(vw, vh, faceBox || lastDetectedFaceBoxRef.current);
+    const portraitCanvas = document.createElement('canvas');
+    const outSize = 320;
+    portraitCanvas.width = outSize;
+    portraitCanvas.height = outSize;
+    const portraitCtx = portraitCanvas.getContext('2d');
+    if (!portraitCtx) return null;
+
+    // Mirror horizontally to match the front-camera preview the student just saw
+    portraitCtx.save();
+    portraitCtx.translate(outSize, 0);
+    portraitCtx.scale(-1, 1);
+    portraitCtx.drawImage(
+      video,
+      crop.sx,
+      crop.sy,
+      crop.sWidth,
+      crop.sHeight,
+      0,
+      0,
+      outSize,
+      outSize
+    );
+    portraitCtx.restore();
+
+    const dataUrl = portraitCanvas.toDataURL('image/jpeg', 0.9);
+    lastLiveFrameCanvasRef.current = matchCanvas;
+    return { matchCanvas, dataUrl };
+  };
+
   // Run Liveness & Face Match loop
   useEffect(() => {
     let animationFrameId: number;
     let timeoutId: NodeJS.Timeout;
+    let cancelled = false;
 
     if (scanStep === 'challenge' && cameraActive && videoRef.current) {
       loadFaceApiModels()
         .then(() => {
+          if (cancelled) return;
           let consecutiveSuccessFrames = 0;
           let faceSeenFrames = 0;
           const currentChallenge = livenessChallenges[currentChallengeIndex] || 'Blink your eyes twice';
 
           timeoutId = setTimeout(() => {
+            if (cancelled) return;
             setLivenessAttempts(prev => prev + 1);
             setChallengeStatusMessage('Challenge timed out');
           }, 12000);
 
           const detectLoop = async () => {
-            if (!videoRef.current || scanStep !== 'challenge') return;
+            if (cancelled || !videoRef.current || scanStep !== 'challenge') return;
             try {
               const detection = await faceapi
                 .detectSingleFace(
@@ -602,6 +789,8 @@ export const StudentPortal: React.FC = () => {
                 )
                 .withFaceLandmarks();
 
+              if (cancelled) return;
+
               if (!detection) {
                 setChallengeStatusMessage('Position your face clearly in front of the camera.');
                 animationFrameId = requestAnimationFrame(detectLoop);
@@ -609,6 +798,14 @@ export const StudentPortal: React.FC = () => {
               }
 
               faceSeenFrames++;
+              const box = detection.detection.box;
+              lastDetectedFaceBoxRef.current = {
+                x: box.x,
+                y: box.y,
+                width: box.width,
+                height: box.height,
+              };
+
               const landmarks = detection.landmarks;
               const leftEye = landmarks.getLeftEye();
               const rightEye = landmarks.getRightEye();
@@ -647,10 +844,40 @@ export const StudentPortal: React.FC = () => {
                     consecutiveSuccessFrames = 0;
                     faceSeenFrames = 0;
                   } else {
-                    setTimeout(() => {
+                    // Liveness verified: keep camera mounted briefly to collect a multi-frame frontal burst
+                    // so head turns / blinks settle before feature extraction
+                    setChallengeStatusMessage('Liveness verified! Hold still & look straight ahead...');
+                    if (activePhotoUrl) {
+                      setRegisteredPhotoFreshUrl(activePhotoUrl);
+                    }
+
+                    const collectFrontalBurst = async () => {
+                      const burst: Array<{ matchCanvas: HTMLCanvasElement; dataUrl: string }> = [];
+                      // Brief settle pause after liveness motion (e.g. head turn / blink / mouth)
+                      await new Promise(r => setTimeout(r, 240));
+                      if (cancelled) return;
+                      for (let i = 0; i < 4; i++) {
+                        if (cancelled) return;
+                        const snap = captureLiveFrameSnapshot(videoRef.current, lastDetectedFaceBoxRef.current);
+                        if (snap) {
+                          burst.push(snap);
+                          setLiveCaptureDataUrl(snap.dataUrl);
+                        }
+                        if (i < 3) {
+                          await new Promise(r => setTimeout(r, 150));
+                        }
+                      }
+                      if (cancelled) return;
+                      lastLiveSnapshotsRef.current = burst;
+                      const bestPreview = burst[burst.length - 1] || null;
+                      if (bestPreview) {
+                        setLiveCaptureDataUrl(bestPreview.dataUrl);
+                      }
                       setScanStep('matching');
-                      executeFaceMatch();
-                    }, 200);
+                      executeFaceMatch(burst, bestPreview?.dataUrl || null);
+                    };
+
+                    collectFrontalBurst();
                     return;
                   }
                 }
@@ -658,30 +885,49 @@ export const StudentPortal: React.FC = () => {
             } catch (e) {
               // ignore
             }
-            animationFrameId = requestAnimationFrame(detectLoop);
+            if (!cancelled) {
+              animationFrameId = requestAnimationFrame(detectLoop);
+            }
           };
 
           detectLoop();
         })
         .catch(err => {
-          setCameraError('Failed to load face verification models: ' + err.message);
+          if (!cancelled) {
+            setCameraError('Failed to load face verification models: ' + err.message);
+          }
         });
     }
 
     return () => {
+      cancelled = true;
       if (animationFrameId) cancelAnimationFrame(animationFrameId);
       if (timeoutId) clearTimeout(timeoutId);
     };
   }, [scanStep, cameraActive, currentChallengeIndex, livenessChallenges]);
 
-const MATCH_THRESHOLD = 0.72;
-const MEDIAN_LIMIT = 0.78;
+  // Execute Step 3 Registered Face Match (High-Accuracy Multi-Feature & Multi-Frame Comparison)
+  const executeFaceMatch = async (
+    preCapturedSnapshots?: Array<{ matchCanvas: HTMLCanvasElement; dataUrl: string }> | null,
+    preCapturedDataUrl?: string | null
+  ) => {
+    const currentLock = getFaceMatchStatus(currentUser.id, primaryActiveSessionId);
+    if (currentLock.isLocked) {
+      stopCamera();
+      setMatchAnalysisState('no_match');
+      setRegisteredPhotoLoading(false);
+      return;
+    }
 
-  // Execute Step 3 Registered Face Match (FAST SINGLE-PASS & PRE-WARMED DESCRIPTOR)
-  const executeFaceMatch = async () => {
     setMatchAnalysisState('comparing');
+    setMatchComparisonResult(null);
     setRegisteredPhotoLoading(true);
     setRegisteredPhotoError(false);
+
+    let capturedDataUrl: string | null = preCapturedDataUrl || liveCaptureDataUrl || null;
+    if (capturedDataUrl) {
+      setLiveCaptureDataUrl(capturedDataUrl);
+    }
 
     try {
       await loadFaceApiModels();
@@ -699,9 +945,10 @@ const MEDIAN_LIMIT = 0.78;
         return;
       }
 
-      let registeredDescriptor: Float32Array | null = null;
-      if (registeredDescriptorRef.current && registeredDescriptorRef.current.url === freshUrl) {
-        registeredDescriptor = registeredDescriptorRef.current.descriptor;
+      // 1. Extract multi-view features (canonical, mirrored, lighting-normalized) from Registered Photo
+      let registeredVariants: ExtractedFaceFeatures[] = [];
+      if (registeredFeaturesRef.current && registeredFeaturesRef.current.url === freshUrl) {
+        registeredVariants = registeredFeaturesRef.current.variants;
       } else {
         const loadImgRobust = (url: string): Promise<HTMLImageElement> => {
           return new Promise((resolve, reject) => {
@@ -722,92 +969,129 @@ const MEDIAN_LIMIT = 0.78;
           return;
         }
 
-        registeredDescriptor = await computeFaceDescriptor(regImg, false);
-        if (registeredDescriptor) {
-          registeredDescriptorRef.current = { url: freshUrl, descriptor: registeredDescriptor };
+        registeredVariants = await extractRegisteredFaceFeatureVariants(regImg);
+        if (registeredVariants.length > 0) {
+          registeredFeaturesRef.current = { url: freshUrl, variants: registeredVariants };
         }
       }
 
-      if (!registeredDescriptor) {
+      if (registeredVariants.length === 0) {
         setRegisteredPhotoError(true);
         setChallengeStatusMessage('Registered photo has no detectable face. Contact the administrator.');
         setMatchAnalysisState('no_match');
         return;
       }
 
-      // Fast candidate frame check using compact 360x270 canvas (stops immediately on first match)
-      const acceptedDistances: number[] = [];
-      const startTime = Date.now();
+      // 2. Collect candidate live frames from burst snapshots (and live video if still active)
+      const candidateSnapshots: Array<{ matchCanvas: HTMLCanvasElement; dataUrl: string }> = [
+        ...(preCapturedSnapshots && preCapturedSnapshots.length > 0
+          ? preCapturedSnapshots
+          : lastLiveSnapshotsRef.current),
+      ];
 
-      if (videoRef.current && videoRef.current.readyState >= 2) {
-        const video = videoRef.current;
-        const canvas = document.createElement('canvas');
-        canvas.width = 360;
-        canvas.height = 270;
-        const ctx = canvas.getContext('2d');
-
-        for (let attempt = 0; attempt < 4 && (Date.now() - startTime) < 2000; attempt++) {
-          if (!ctx || !videoRef.current) break;
-          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-
-          try {
-            const desc = await computeFaceDescriptor(canvas, false);
-            if (desc) {
-              const distance = faceapi.euclideanDistance(registeredDescriptor, desc);
-              acceptedDistances.push(distance);
-              if (distance < MATCH_THRESHOLD) {
-                break; // Immediate match found!
-              }
-            }
-          } catch (e) {
-            // ignore frame capture error
+      if (
+        candidateSnapshots.length < 4 &&
+        videoRef.current &&
+        videoRef.current.readyState >= 2 &&
+        videoRef.current.videoWidth > 0
+      ) {
+        const extraNeeded = 4 - candidateSnapshots.length;
+        for (let i = 0; i < extraNeeded; i++) {
+          const liveSnap = captureLiveFrameSnapshot(videoRef.current, lastDetectedFaceBoxRef.current);
+          if (!liveSnap) break;
+          candidateSnapshots.push(liveSnap);
+          if (i < extraNeeded - 1) {
+            await new Promise(r => setTimeout(r, 120));
           }
-          await new Promise(r => setTimeout(r, 60));
         }
       }
 
-      if (acceptedDistances.length === 0 && videoRef.current) {
-        try {
-          const fallbackDesc = await computeFaceDescriptor(videoRef.current, false);
-          if (fallbackDesc) {
-            const distance = faceapi.euclideanDistance(registeredDescriptor, fallbackDesc);
-            acceptedDistances.push(distance);
-          }
-        } catch (e) {}
+      if (candidateSnapshots.length === 0 && lastLiveFrameCanvasRef.current) {
+        candidateSnapshots.push({
+          matchCanvas: lastLiveFrameCanvasRef.current,
+          dataUrl: capturedDataUrl || '',
+        });
       }
 
-      if (acceptedDistances.length === 0) {
+      // 3. Extract high-precision SSD MobileNet + 68-landmark + 128-D features from each live frame
+      const extractedLiveFrames: ExtractedFaceFeatures[] = [];
+      let bestQualityScore = -1;
+
+      for (const snap of candidateSnapshots) {
+        try {
+          const features = await extractFaceFeatures(snap.matchCanvas, {
+            preferSsdMobileNet: true,
+            maxDim: 640,
+            variantLabel: 'live',
+            normalizeLightingFallback: true,
+          });
+          if (features) {
+            extractedLiveFrames.push(features);
+            if (snap.dataUrl && features.pose.qualityScore > bestQualityScore) {
+              bestQualityScore = features.pose.qualityScore;
+              capturedDataUrl = snap.dataUrl;
+              setLiveCaptureDataUrl(snap.dataUrl);
+            }
+          }
+        } catch {
+          // ignore individual frame extraction failure
+        }
+      }
+
+      if (
+        extractedLiveFrames.length === 0 &&
+        videoRef.current &&
+        videoRef.current.readyState >= 2
+      ) {
+        try {
+          const fallbackFeatures = await extractFaceFeatures(videoRef.current, {
+            preferSsdMobileNet: true,
+            maxDim: 640,
+            variantLabel: 'live',
+            normalizeLightingFallback: true,
+          });
+          if (fallbackFeatures) {
+            extractedLiveFrames.push(fallbackFeatures);
+          }
+        } catch {
+          // ignore fallback error
+        }
+      }
+
+      // 4. Run calibrated multi-feature biometric fusion across both images
+      const comparison = evaluateBiometricFaceMatch(registeredVariants, extractedLiveFrames);
+      setMatchComparisonResult(comparison);
+
+      if (extractedLiveFrames.length === 0) {
         setMatchAnalysisState('no_match');
-        setMatchAttemptsCount(c => c + 1);
+        recordFaceMatchFailure({
+          student: currentUser,
+          sessionId: primaryActiveSessionId,
+          reason: `Attendance locked: Face verification failed ${MAX_FACE_MATCH_ATTEMPTS} of ${MAX_FACE_MATCH_ATTEMPTS} allowed attempts (no clear frontal face detected).`,
+        });
         return;
       }
 
-      const sorted = [...acceptedDistances].sort((a, b) => a - b);
-      const medianDistance = sorted[Math.floor(sorted.length / 2)];
-      const matchesBelowThreshold = acceptedDistances.filter(d => d < MATCH_THRESHOLD).length;
-
-      if ((matchesBelowThreshold >= 1 && medianDistance < MEDIAN_LIMIT) || sorted[0] < MATCH_THRESHOLD) {
+      if (comparison.isMatch) {
         setMatchAnalysisState('match');
         setVerificationVerifiedAt(Date.now());
       } else {
         setMatchAnalysisState('no_match');
-        setMatchAttemptsCount(c => c + 1);
+        recordFaceMatchFailure({
+          student: currentUser,
+          sessionId: primaryActiveSessionId,
+          reason: `Attendance locked: Face did not match registered photo after ${MAX_FACE_MATCH_ATTEMPTS} of ${MAX_FACE_MATCH_ATTEMPTS} allowed attempts (${comparison.reason}).`,
+        });
       }
     } catch (err: any) {
       console.error('Face match error:', err);
       setRegisteredPhotoError(true);
       setMatchAnalysisState('no_match');
-      setMatchAttemptsCount(c => c + 1);
     } finally {
-      if (videoRef.current) {
-        const video = videoRef.current;
-        const canvas = document.createElement('canvas');
-        canvas.width = video.videoWidth || 640;
-        canvas.height = video.videoHeight || 480;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-          setLiveCaptureDataUrl(canvas.toDataURL('image/jpeg', 0.85));
+      if (!capturedDataUrl && videoRef.current && videoRef.current.readyState >= 2 && videoRef.current.videoWidth > 0) {
+        const finalSnap = captureLiveFrameSnapshot(videoRef.current, lastDetectedFaceBoxRef.current);
+        if (finalSnap) {
+          setLiveCaptureDataUrl(finalSnap.dataUrl);
         }
       }
       // Privacy and cleanup: stop camera tracks, clear canvases, drop references
@@ -1019,12 +1303,26 @@ const MEDIAN_LIMIT = 0.78;
                 onClick={() => {
                   setActiveTab('scan_attendance');
                   setScanStep('consent');
-                  initializeLivenessChallenges();
+                  if (!faceMatchStatus.isLocked) {
+                    initializeLivenessChallenges();
+                  }
                 }}
-                className="flex items-center justify-center gap-1.5 px-4 py-2.5 sm:py-2 min-h-[44px] sm:min-h-0 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg shadow-xs transition-colors cursor-pointer whitespace-nowrap"
+                className={`flex items-center justify-center gap-1.5 px-4 py-2.5 sm:py-2 min-h-[44px] sm:min-h-0 text-white text-xs font-semibold rounded-lg shadow-xs transition-colors cursor-pointer whitespace-nowrap ${
+                  faceMatchStatus.isLocked
+                    ? 'bg-rose-700 hover:bg-rose-800'
+                    : 'bg-emerald-700 hover:bg-emerald-800'
+                }`}
               >
-                <Camera className="w-4 h-4 shrink-0" />
-                <span>Verify & Scan Attendance</span>
+                {faceMatchStatus.isLocked ? (
+                  <Lock className="w-4 h-4 shrink-0" />
+                ) : (
+                  <Camera className="w-4 h-4 shrink-0" />
+                )}
+                <span>
+                  {faceMatchStatus.isLocked
+                    ? `Attendance Locked (${faceMatchStatus.attemptsUsed}/${faceMatchStatus.maxAttempts})`
+                    : 'Verify & Scan Attendance'}
+                </span>
               </button>
             </div>
           </div>
@@ -1252,30 +1550,166 @@ const MEDIAN_LIMIT = 0.78;
                     </div>
                   )}
 
+                  {/* Same Wi-Fi Network Live Status Banner */}
+                  {(() => {
+                    const wifiLockedSession = activeSectionSessions.find(s => s.wifiRestrictionEnabled);
+                    const verdict = wifiLockedSession ? wifiStatusBySession[wifiLockedSession.id] : undefined;
+                    const isVerified = verdict?.verified === true;
+                    const isBlocked = verdict?.verified === false;
+                    return (
+                      <div
+                        data-testid="student-wifi-status-banner"
+                        className={`p-3.5 rounded-xl border text-xs space-y-2 ${
+                          isVerified
+                            ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+                            : isBlocked
+                            ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-900 dark:text-rose-200'
+                            : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 font-semibold">
+                            {isBlocked ? (
+                              <WifiOff className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+                            ) : (
+                              <Wifi className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                            )}
+                            <span>
+                              {wifiChecking
+                                ? 'Checking classroom Wi-Fi network...'
+                                : wifiLockedSession
+                                ? isVerified
+                                  ? `Same Wi-Fi Verified · ${wifiLockedSession.wifiNetworkLabel || 'Classroom Wi-Fi'}`
+                                  : isBlocked
+                                  ? `Different Wi-Fi Network — Connect to ${wifiLockedSession.wifiNetworkLabel || 'Classroom Wi-Fi'}`
+                                  : `Same Wi-Fi Required · ${wifiLockedSession.wifiNetworkLabel || 'Classroom Wi-Fi'}`
+                                : 'Same Wi-Fi Network Check Ready'}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => checkActiveSessionsWifi()}
+                            disabled={wifiChecking}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 cursor-pointer"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${wifiChecking ? 'animate-spin' : ''}`} />
+                            Re-check Wi-Fi
+                          </button>
+                        </div>
+                        {verdict ? (
+                          <p className="text-[11px] leading-relaxed">
+                            {verdict.reason}{' '}
+                            {verdict.studentIp && (
+                              <span className="font-mono opacity-80">(Your IP: {verdict.studentIp})</span>
+                            )}
+                          </p>
+                        ) : (
+                          <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                            Attendance can only be marked while connected to the same Wi-Fi network as your instructor.
+                            {studentNetworkInfo?.ip && (
+                              <span className="font-mono ml-1">(Detected IP: {studentNetworkInfo.ip})</span>
+                            )}
+                          </p>
+                        )}
+                        {wifiCheckError && (
+                          <p className="text-[11px] text-rose-700 dark:text-rose-300">{wifiCheckError}</p>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* Face Verification Attempts / 3-Attempt Lockout Banner */}
+                  {faceMatchStatus.isLocked ? (
+                    <div
+                      data-testid="student-face-lockout-banner"
+                      className="p-4 rounded-xl border-2 border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 text-rose-950 dark:text-rose-100 space-y-3"
+                    >
+                      <div className="flex items-start gap-3">
+                        <div className="w-9 h-9 rounded-lg bg-rose-600 text-white flex items-center justify-center shrink-0">
+                          <Lock className="w-4 h-4" />
+                        </div>
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h4 className="text-xs sm:text-sm font-bold text-rose-900 dark:text-rose-100">
+                              Attendance Locked — {faceMatchStatus.attemptsUsed} of {faceMatchStatus.maxAttempts} Face Match Attempts Used
+                            </h4>
+                            <span className="px-2 py-0.5 text-[10px] font-bold font-mono uppercase rounded bg-rose-600 text-white">
+                              0 Attempts Left
+                            </span>
+                          </div>
+                          <p className="text-xs text-rose-800 dark:text-rose-200 leading-relaxed">
+                            Your face did not match your registered photo after {faceMatchStatus.maxAttempts} attempts. You can no longer mark attendance for this session. Contact your instructor or submit a teacher-assisted review request.
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowTeacherReviewModal(true)}
+                        className="w-full sm:w-auto px-4 py-2 min-h-[40px] bg-rose-700 hover:bg-rose-800 text-white rounded-lg text-xs font-semibold cursor-pointer transition-colors"
+                      >
+                        Request Teacher-Assisted Review
+                      </button>
+                    </div>
+                  ) : faceMatchStatus.attemptsUsed > 0 ? (
+                    <div
+                      data-testid="student-face-attempts-warning"
+                      className="p-3.5 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-100 flex items-start gap-2.5 text-xs"
+                    >
+                      <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                      <div className="space-y-0.5">
+                        <div className="font-bold">
+                          Face Verification Warning: {faceMatchStatus.attemptsUsed} of {faceMatchStatus.maxAttempts} attempts failed · {faceMatchStatus.attemptsRemaining} {faceMatchStatus.attemptsRemaining === 1 ? 'attempt' : 'attempts'} remaining
+                        </div>
+                        <p className="text-[11px] text-amber-800 dark:text-amber-200">
+                          After {faceMatchStatus.maxAttempts} failed face matches, attendance marking is locked for this session.
+                        </p>
+                      </div>
+                    </div>
+                  ) : null}
+
                   <label className="flex items-start gap-3 p-3.5 bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 rounded-lg cursor-pointer">
                     <input
                       type="checkbox"
                       checked={consentAgreed}
+                      disabled={faceMatchStatus.isLocked}
                       onChange={e => setConsentAgreed(e.target.checked)}
-                      className="mt-0.5 w-4 h-4 rounded text-emerald-600 shrink-0"
+                      className="mt-0.5 w-4 h-4 rounded text-emerald-600 shrink-0 disabled:opacity-50"
                     />
                     <span className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
                       I grant consent for transient facial verification against my student photo for recording attendance today.
                     </span>
                   </label>
 
-                  <button
-                    type="button"
-                    disabled={!consentAgreed || !hasRegisteredPhoto}
-                    onClick={() => {
-                      initializeLivenessChallenges();
-                      setScanStep('challenge');
-                      startFrontCamera();
-                    }}
-                    className="w-full py-3 min-h-[46px] px-4 bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 dark:disabled:bg-slate-700 text-white text-xs sm:text-sm font-semibold rounded-xl cursor-pointer transition-colors"
-                  >
-                    Proceed to Liveness Challenge &rarr;
-                  </button>
+                  {(() => {
+                    const wifiLockedSessions = activeSectionSessions.filter(s => s.wifiRestrictionEnabled);
+                    const isBlockedByWifi =
+                      wifiLockedSessions.length > 0 &&
+                      wifiLockedSessions.every(s => wifiStatusBySession[s.id]?.verified === false);
+                    const isLockedOut = faceMatchStatus.isLocked;
+                    return (
+                      <button
+                        type="button"
+                        data-testid="student-proceed-liveness-btn"
+                        disabled={!consentAgreed || !hasRegisteredPhoto || isBlockedByWifi || isLockedOut}
+                        onClick={() => {
+                          if (isLockedOut) return;
+                          setLiveCaptureDataUrl(null);
+                          lastLiveFrameCanvasRef.current = null;
+                          lastDetectedFaceBoxRef.current = null;
+                          initializeLivenessChallenges();
+                          setScanStep('challenge');
+                          startFrontCamera();
+                        }}
+                        className="w-full py-3 min-h-[46px] px-4 bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 dark:disabled:bg-slate-700 disabled:text-slate-600 dark:disabled:text-slate-400 text-white text-xs sm:text-sm font-semibold rounded-xl cursor-pointer disabled:cursor-not-allowed transition-colors"
+                      >
+                        {isLockedOut
+                          ? `Attendance Locked (0 of ${faceMatchStatus.maxAttempts} Face Attempts Left)`
+                          : isBlockedByWifi
+                          ? 'Connect to Same Classroom Wi-Fi to Proceed'
+                          : 'Proceed to Liveness Challenge →'}
+                      </button>
+                    );
+                  })()}
                 </div>
               )}
 
@@ -1337,30 +1771,58 @@ const MEDIAN_LIMIT = 0.78;
                   <div className="flex flex-row items-center justify-center gap-5 sm:gap-8">
                     {/* LEFT: Registered Photo */}
                     <div className="text-center">
-                      <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full overflow-hidden border-4 border-indigo-600 mx-auto bg-slate-100 dark:bg-slate-800 flex items-center justify-center relative shadow-md">
-                        {registeredPhotoLoading ? (
-                          <div className="w-6 h-6 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" />
-                        ) : registeredPhotoError ? (
-                          <span className="text-[10px] text-rose-600 p-2 text-center">Failed to load</span>
-                        ) : registeredPhotoFreshUrl ? (
-                          <img src={registeredPhotoFreshUrl} alt="Registered" className="w-full h-full object-cover" />
-                        ) : (
-                          <span className="text-xs text-slate-400">No Photo</span>
-                        )}
+                      <div className="relative w-24 h-24 sm:w-28 sm:h-28 mx-auto">
+                        <div className="w-full h-full rounded-full overflow-hidden border-4 border-indigo-600 bg-slate-100 dark:bg-slate-800 flex items-center justify-center shadow-md">
+                          {registeredPhotoLoading && !(registeredPhotoFreshUrl || activePhotoUrl) ? (
+                            <div className="w-6 h-6 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" />
+                          ) : registeredPhotoError ? (
+                            <span className="text-[10px] text-rose-600 p-2 text-center">Failed to load</span>
+                          ) : (registeredPhotoFreshUrl || activePhotoUrl) ? (
+                            <img
+                              src={registeredPhotoFreshUrl || activePhotoUrl}
+                              alt="Registered Face"
+                              className="block w-full h-full object-cover object-center"
+                            />
+                          ) : (
+                            <span className="text-xs text-slate-400">No Photo</span>
+                          )}
+                        </div>
                       </div>
                       <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 mt-2 block">Registered Photo</span>
                     </div>
 
                     {/* RIGHT: Live Capture */}
                     <div className="text-center">
-                      <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full overflow-hidden border-4 border-emerald-500 mx-auto bg-slate-100 dark:bg-slate-800 flex items-center justify-center shadow-md">
-                        {liveCaptureDataUrl ? (
-                          <img src={liveCaptureDataUrl} alt="Live Capture" className="w-full h-full object-cover" />
-                        ) : (
-                          <span className="text-xs text-slate-400">Captured</span>
+                      <div className="relative w-24 h-24 sm:w-28 sm:h-28 mx-auto">
+                        <div
+                          className={`w-full h-full rounded-full overflow-hidden border-4 bg-slate-100 dark:bg-slate-800 flex items-center justify-center shadow-md ${
+                            matchAnalysisState === 'no_match'
+                              ? 'border-rose-500'
+                              : 'border-emerald-500'
+                          }`}
+                        >
+                          {liveCaptureDataUrl ? (
+                            <img
+                              src={liveCaptureDataUrl}
+                              alt="Verified Live Capture"
+                              className="block w-full h-full object-cover object-center"
+                            />
+                          ) : (
+                            <span className="text-xs text-slate-400">Capturing...</span>
+                          )}
+                        </div>
+                        {matchAnalysisState === 'match' && (
+                          <span
+                            aria-label="Face Verified Badge"
+                            className="absolute -bottom-0.5 -right-0.5 w-7 h-7 rounded-full bg-emerald-600 text-white border-2 border-white dark:border-slate-900 flex items-center justify-center shadow-sm"
+                          >
+                            <Check className="w-4 h-4 stroke-[3]" />
+                          </span>
                         )}
                       </div>
-                      <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 mt-2 block">Live Capture</span>
+                      <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 mt-2 block">
+                        {matchAnalysisState === 'match' ? 'Verified Face' : 'Live Capture'}
+                      </span>
                     </div>
                   </div>
 
@@ -1369,7 +1831,7 @@ const MEDIAN_LIMIT = 0.78;
                       <p>Registered photo could not be loaded.</p>
                       <button
                         type="button"
-                        onClick={executeFaceMatch}
+                        onClick={() => executeFaceMatch(lastLiveSnapshotsRef.current, liveCaptureDataUrl)}
                         className="px-4 py-2 bg-rose-700 text-white rounded-lg text-xs font-semibold cursor-pointer"
                       >
                         Retry
@@ -1377,30 +1839,113 @@ const MEDIAN_LIMIT = 0.78;
                     </div>
                   )}
 
+                  {matchAnalysisState !== 'comparing' && matchComparisonResult && !registeredPhotoError && (
+                    <div className="max-w-md mx-auto text-left p-3.5 sm:p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800/50 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-bold text-slate-900 dark:text-white">
+                            2-Image Facial Feature Comparison
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                            {matchComparisonResult.framesEvaluated} live {matchComparisonResult.framesEvaluated === 1 ? 'frame' : 'frames'} analyzed · {matchComparisonResult.frontalFramesUsed} frontal
+                          </div>
+                        </div>
+                        <span
+                          className={`px-2.5 py-1 rounded-full text-[11px] font-bold font-mono ${
+                            matchComparisonResult.isMatch
+                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
+                              : 'bg-rose-100 text-rose-800 dark:bg-rose-950/70 dark:text-rose-300'
+                          }`}
+                        >
+                          {matchComparisonResult.confidencePercent}% {matchComparisonResult.isMatch ? 'Match' : 'Mismatch'}
+                        </span>
+                      </div>
+
+                      <div className="space-y-2">
+                        {matchComparisonResult.featureChecks.map(check => (
+                          <div key={check.label} className="space-y-1">
+                            <div className="flex items-center justify-between gap-2 text-[11px]">
+                              <span className="font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full ${
+                                    check.passed ? 'bg-emerald-500' : 'bg-rose-500'
+                                  }`}
+                                />
+                                {check.label}
+                              </span>
+                              <span className="font-mono text-slate-600 dark:text-slate-300">
+                                {check.scorePercent}% · {check.detail}
+                              </span>
+                            </div>
+                            <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                              <div
+                                className={`h-full rounded-full transition-all ${
+                                  check.passed ? 'bg-emerald-500' : 'bg-rose-500'
+                                }`}
+                                style={{ width: `${check.scorePercent}%` }}
+                              />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed pt-1 border-t border-slate-200/80 dark:border-slate-700/80">
+                        {matchComparisonResult.reason}
+                      </p>
+                    </div>
+                  )}
+
                   {matchAnalysisState === 'no_match' && !registeredPhotoError && (
                     <div className="space-y-3">
+                      <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold font-mono bg-rose-100 dark:bg-rose-950/70 text-rose-800 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
+                        {faceMatchStatus.isLocked ? (
+                          <>
+                            <Lock className="w-3.5 h-3.5" />
+                            <span>
+                              {faceMatchStatus.attemptsUsed} of {faceMatchStatus.maxAttempts} attempts used · Attendance Locked
+                            </span>
+                          </>
+                        ) : (
+                          <span>
+                            Attempt {faceMatchStatus.attemptsUsed} of {faceMatchStatus.maxAttempts} failed · {faceMatchStatus.attemptsRemaining} {faceMatchStatus.attemptsRemaining === 1 ? 'attempt' : 'attempts'} left
+                          </span>
+                        )}
+                      </div>
                       <p className="text-xs text-rose-600 dark:text-rose-400 font-semibold">Face doesn&apos;t match institutional enrollment record.</p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 italic">Tip: Face a window or light, remove glasses or a cap if possible, and keep a neutral expression.</p>
-                      {matchAttemptsCount < 3 ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setScanStep('challenge');
-                            initializeLivenessChallenges();
-                            startFrontCamera();
-                          }}
-                          className="w-full sm:w-auto px-5 py-2.5 min-h-[44px] bg-indigo-600 text-white rounded-xl text-xs font-semibold cursor-pointer"
-                        >
-                          Try again ({3 - matchAttemptsCount} attempts left)
-                        </button>
+                      {!faceMatchStatus.isLocked ? (
+                        <>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 italic">Tip: Face a window or light, look straight ahead without tilting your head, and remove glasses or a cap if possible.</p>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (faceMatchStatus.isLocked) return;
+                              setLiveCaptureDataUrl(null);
+                              setMatchComparisonResult(null);
+                              lastLiveFrameCanvasRef.current = null;
+                              lastLiveSnapshotsRef.current = [];
+                              lastDetectedFaceBoxRef.current = null;
+                              setScanStep('challenge');
+                              initializeLivenessChallenges();
+                              startFrontCamera();
+                            }}
+                            className="w-full sm:w-auto px-5 py-2.5 min-h-[44px] bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-semibold cursor-pointer"
+                          >
+                            Try again ({faceMatchStatus.attemptsRemaining} of {faceMatchStatus.maxAttempts} {faceMatchStatus.attemptsRemaining === 1 ? 'attempt' : 'attempts'} left)
+                          </button>
+                        </>
                       ) : (
-                        <button
-                          type="button"
-                          onClick={() => setShowTeacherReviewModal(true)}
-                          className="w-full sm:w-auto px-5 py-2.5 min-h-[44px] bg-rose-700 text-white rounded-xl text-xs font-semibold cursor-pointer"
-                        >
-                          Request teacher-assisted review
-                        </button>
+                        <div className="p-4 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 rounded-xl space-y-3 max-w-md mx-auto">
+                          <p className="text-xs font-semibold text-rose-900 dark:text-rose-200 leading-relaxed">
+                            Maximum {faceMatchStatus.maxAttempts} face verification attempts reached. You can no longer mark attendance for this session.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => setShowTeacherReviewModal(true)}
+                            className="w-full sm:w-auto px-5 py-2.5 min-h-[44px] bg-rose-700 hover:bg-rose-800 text-white rounded-xl text-xs font-semibold cursor-pointer"
+                          >
+                            Request teacher-assisted review
+                          </button>
+                        </div>
                       )}
                     </div>
                   )}
@@ -1447,20 +1992,64 @@ const MEDIAN_LIMIT = 0.78;
 
                   {activeSectionSessions.length > 0 ? (
                     <div className="p-3 bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 rounded-xl space-y-2.5">
-                      <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">Active Faculty Sessions:</span>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">Active Faculty Sessions:</span>
+                        <button
+                          type="button"
+                          onClick={() => checkActiveSessionsWifi()}
+                          disabled={wifiChecking}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 rounded cursor-pointer"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${wifiChecking ? 'animate-spin' : ''}`} />
+                          Re-check Wi-Fi
+                        </button>
+                      </div>
                       {activeSectionSessions.map(sess => {
                         const subj = subjects.find(s => s.id === sess.subjectId);
                         const isAllotted = studentSubjects.some(sub => sub.id === sess.subjectId);
+                        const wifiVerdict = wifiStatusBySession[sess.id];
+                        const wifiBlocked = Boolean(sess.wifiRestrictionEnabled && wifiVerdict && !wifiVerdict.verified);
+                        const sessFaceLock = getFaceMatchStatus(currentUser.id, sess.id);
+                        const isSubmitting = submittingScanSessionId === sess.id;
 
                         return (
                           <div key={sess.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs">
-                            <div className="min-w-0">
+                            <div className="min-w-0 space-y-1">
                               <div className="font-semibold text-slate-900 dark:text-white truncate">{subj?.name}</div>
                               <div className="text-slate-500 dark:text-slate-400 font-mono text-[10px]">Room {sess.room}</div>
+                              {sessFaceLock.isLocked && (
+                                <div className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
+                                  <Lock className="w-3 h-3" />
+                                  Attendance Locked ({sessFaceLock.attemptsUsed}/{sessFaceLock.maxAttempts} Face Mismatch)
+                                </div>
+                              )}
+                              {sess.wifiRestrictionEnabled && (
+                                <div
+                                  className={`inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded ${
+                                    wifiBlocked
+                                      ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
+                                      : 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
+                                  }`}
+                                >
+                                  {wifiBlocked ? <WifiOff className="w-3 h-3" /> : <Wifi className="w-3 h-3" />}
+                                  {wifiBlocked
+                                    ? `Different Wi-Fi (Requires ${sess.wifiNetworkLabel || 'Classroom Wi-Fi'})`
+                                    : `Same Wi-Fi Verified · ${sess.wifiNetworkLabel || 'Classroom Wi-Fi'}`}
+                                </div>
+                              )}
                             </div>
                             <button
                               type="button"
-                              onClick={() => {
+                              disabled={isSubmitting || sessFaceLock.isLocked}
+                              onClick={async () => {
+                                if (sessFaceLock.isLocked) {
+                                  setScanResult({
+                                    success: false,
+                                    message: `Attendance locked: Face verification failed ${sessFaceLock.attemptsUsed} of ${sessFaceLock.maxAttempts} allowed attempts. You can no longer mark attendance for this session.`,
+                                  });
+                                  setScanStep('result');
+                                  return;
+                                }
                                 // Check allotted subject
                                 if (!isAllotted) {
                                   setScanResult({ success: false, message: 'This session is not for your allotted subjects.' });
@@ -1474,21 +2063,63 @@ const MEDIAN_LIMIT = 0.78;
                                   return;
                                 }
 
+                                setSubmittingScanSessionId(sess.id);
+                                let serverWifiVerified: boolean | undefined;
+                                let serverWifiReason: string | undefined;
+                                let studentNetworkIp: string | undefined;
+
+                                if (sess.wifiRestrictionEnabled) {
+                                  try {
+                                    const freshVerdict = await verifyStudentWifiOnServer({
+                                      wifiRestrictionEnabled: true,
+                                      facultyIp: sess.facultyNetworkIp,
+                                      facultySubnet: sess.facultyNetworkSubnet,
+                                      matchMode: sess.wifiMatchMode || 'exact_ip',
+                                      allowedCidrs: systemSettings.allowedCampusWifiCidrs,
+                                      wifiNetworkLabel: sess.wifiNetworkLabel,
+                                    });
+                                    setWifiStatusBySession(prev => ({ ...prev, [sess.id]: freshVerdict }));
+                                    serverWifiVerified = freshVerdict.verified;
+                                    serverWifiReason = freshVerdict.reason;
+                                    studentNetworkIp = freshVerdict.studentIp;
+                                  } catch {
+                                    serverWifiVerified = false;
+                                    serverWifiReason =
+                                      'Unable to confirm your Wi-Fi network with the server. Ensure you are connected to the classroom Wi-Fi and try again.';
+                                  }
+                                }
+
                                 stopCamera();
                                 const res = processStudentScan({
                                   sessionId: sess.id,
                                   student: currentUser,
                                   scannedToken: sess.currentQrToken,
+                                  studentNetworkIp,
+                                  serverWifiVerified,
+                                  serverWifiReason,
                                 });
+                                setSubmittingScanSessionId(null);
                                 setScanResult({
                                   success: res.success,
-                                  message: res.success ? `Attendance recorded successfully for ${subj?.name} via Face+QR (browser-side)!` : res.message,
+                                  message: res.success
+                                    ? `Attendance recorded successfully for ${subj?.name} via Face+QR${sess.wifiRestrictionEnabled ? ' + Same Wi-Fi Verified' : ''}!`
+                                    : res.message,
                                 });
                                 setScanStep('result');
                               }}
-                              className="w-full sm:w-auto px-3.5 py-2.5 sm:py-1.5 min-h-[42px] sm:min-h-0 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold rounded-lg text-xs cursor-pointer shrink-0"
+                              className={`w-full sm:w-auto px-3.5 py-2.5 sm:py-1.5 min-h-[42px] sm:min-h-0 font-semibold rounded-lg text-xs cursor-pointer disabled:cursor-not-allowed shrink-0 ${
+                                sessFaceLock.isLocked
+                                  ? 'bg-slate-300 dark:bg-slate-700 text-slate-600 dark:text-slate-400'
+                                  : wifiBlocked
+                                  ? 'bg-rose-700 hover:bg-rose-800 text-white'
+                                  : 'bg-emerald-700 hover:bg-emerald-800 text-white'
+                              }`}
                             >
-                              Scan & Record Attendance
+                              {sessFaceLock.isLocked
+                                ? 'Locked (3/3 Face Mismatch)'
+                                : isSubmitting
+                                ? 'Verifying Wi-Fi...'
+                                : 'Scan & Record Attendance'}
                             </button>
                           </div>
                         );
@@ -1505,9 +2136,27 @@ const MEDIAN_LIMIT = 0.78;
               {/* Step 5: Result */}
               {scanStep === 'result' && scanResult && (
                 <div className="py-4 text-center space-y-4">
-                  <div className={`w-16 h-16 rounded-full mx-auto flex items-center justify-center ${scanResult.success ? 'bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-400' : 'bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-400'}`}>
-                    {scanResult.success ? <CheckCircle2 className="w-8 h-8" /> : <AlertCircle className="w-8 h-8" />}
-                  </div>
+                  {scanResult.success && liveCaptureDataUrl ? (
+                    <div className="relative w-20 h-20 sm:w-24 sm:h-24 mx-auto">
+                      <div className="w-full h-full rounded-full overflow-hidden border-4 border-emerald-500 bg-slate-100 dark:bg-slate-800 shadow-md">
+                        <img
+                          src={liveCaptureDataUrl}
+                          alt="Verified Student Face"
+                          className="block w-full h-full object-cover object-center"
+                        />
+                      </div>
+                      <span
+                        aria-label="Attendance Verified Badge"
+                        className="absolute -bottom-0.5 -right-0.5 w-7 h-7 rounded-full bg-emerald-600 text-white border-2 border-white dark:border-slate-900 flex items-center justify-center shadow-sm"
+                      >
+                        <Check className="w-4 h-4 stroke-[3]" />
+                      </span>
+                    </div>
+                  ) : (
+                    <div className={`w-16 h-16 rounded-full mx-auto flex items-center justify-center ${scanResult.success ? 'bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-400' : 'bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-400'}`}>
+                      {scanResult.success ? <CheckCircle2 className="w-8 h-8" /> : <AlertCircle className="w-8 h-8" />}
+                    </div>
+                  )}
                   <div>
                     <h3 className={`text-base font-bold ${scanResult.success ? 'text-emerald-900 dark:text-emerald-300' : 'text-rose-900 dark:text-rose-300'}`}>
                       {scanResult.success ? 'Attendance Verified & Logged!' : 'Attendance Rejected'}
@@ -1519,6 +2168,9 @@ const MEDIAN_LIMIT = 0.78;
                     onClick={() => {
                       setScanStep('consent');
                       setScanResult(null);
+                      setLiveCaptureDataUrl(null);
+                      lastLiveFrameCanvasRef.current = null;
+                      lastDetectedFaceBoxRef.current = null;
                     }}
                     className="w-full sm:w-auto px-5 py-2.5 min-h-[44px] text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg cursor-pointer"
                   >
@@ -2406,43 +3058,141 @@ const MEDIAN_LIMIT = 0.78;
           )}
 
           {/* TAB 9: CLASS PARTICIPATION RUBRIC */}
-          {activeTab === 'participation_marks' && (
-            <div className="space-y-4 sm:space-y-6">
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs">
-                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">Class Participation Rubric Breakdown</h3>
-                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                  Full transparency into your 5-mark participation grade, component weightages, and Not Applicable redistribution.
-                </p>
-              </div>
+          {activeTab === 'participation_marks' && (() => {
+            const thresholdPercent = systemSettings.lowParticipationThresholdPercent ?? 60;
+            const thresholdMarks = (thresholdPercent / 100) * 5;
+            const filteredBreakdowns =
+              rubricSubjectFilter === 'all'
+                ? subjectRubricBreakdowns
+                : subjectRubricBreakdowns.filter(b => b.subject.id === rubricSubjectFilter);
+            const avgScoreAll =
+              subjectRubricBreakdowns.length > 0
+                ? subjectRubricBreakdowns.reduce((acc, b) => acc + b.provisionalScore, 0) /
+                  subjectRubricBreakdowns.length
+                : 0;
+            const approvedCount = subjectRubricBreakdowns.filter(b => b.status === 'Approved').length;
 
-              <div className="space-y-4">
-                {participationScores
-                  .filter(ps => ps.studentId === currentUser.id)
-                  .map(score => {
-                    const subj = subjects.find(s => s.id === score.subjectId);
-                    const isBelow = score.provisionalScore < ((systemSettings.lowParticipationThresholdPercent ?? 60) / 100) * 5;
+            return (
+              <div className="space-y-4 sm:space-y-6">
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs space-y-3.5">
+                  <div className="min-w-0">
+                    <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                      Class Participation Rubric Breakdown
+                    </h3>
+                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                      Full transparency into your 5-mark participation grade, component weightages, and Not Applicable redistribution across all {subjectRubricBreakdowns.length} enrolled subjects.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2.5 border-t border-slate-100 dark:border-slate-800">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="px-3 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800/80 text-xs">
+                        <span className="text-slate-500 dark:text-slate-400 mr-1.5">Overall Avg:</span>
+                        <strong className="font-mono text-indigo-700 dark:text-indigo-300">
+                          {avgScoreAll.toFixed(2)} / 5.00
+                        </strong>
+                      </div>
+                      <div className="px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs">
+                        <span className="text-slate-500 dark:text-slate-400 mr-1.5">Subjects:</span>
+                        <strong className="font-mono text-slate-800 dark:text-slate-100">
+                          {subjectRubricBreakdowns.length}
+                        </strong>
+                        {approvedCount > 0 && (
+                          <span className="text-slate-500 dark:text-slate-400 ml-1">
+                            ({approvedCount} faculty approved)
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <select
+                      aria-label="Filter rubric breakdown by subject"
+                      value={rubricSubjectFilter}
+                      onChange={e => setRubricSubjectFilter(e.target.value)}
+                      className="w-full sm:w-64 min-h-[38px] px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    >
+                      <option value="all">All Subjects ({subjectRubricBreakdowns.length})</option>
+                      {subjectRubricBreakdowns.map(item => (
+                        <option key={item.subject.id} value={item.subject.id}>
+                          {item.subject.code} — {item.subject.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="space-y-4">
+                  {filteredBreakdowns.map(score => {
+                    const isBelow = score.provisionalScore < thresholdMarks;
+                    const pct = Math.min(100, Math.max(0, (score.provisionalScore / 5) * 100));
+                    const redistributedNames: string[] = [];
+                    if (score.naFlags.assignment) redistributedNames.push('Assignments');
+                    if (score.naFlags.quiz) redistributedNames.push('Quizzes');
+                    if (score.naFlags.coding) redistributedNames.push('Coding Lab');
+                    if (score.naFlags.discussion) redistributedNames.push('Discussion');
+                    if (score.naFlags.consistency) redistributedNames.push('Consistency');
+
+                    const statusBadgeClass =
+                      score.status === 'Approved'
+                        ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                        : score.status === 'Provisional'
+                          ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700';
 
                     return (
-                      <div key={score.id} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs space-y-4">
+                      <div
+                        key={score.id}
+                        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-xs space-y-4"
+                      >
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-b border-slate-100 dark:border-slate-800 pb-3">
-                          <div className="min-w-0">
-                            <span className="inline-block text-xs font-semibold px-2 py-0.5 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 rounded border border-blue-200 dark:border-blue-800">
-                              {subj?.name}
-                            </span>
-                            <div className="text-xs text-slate-600 dark:text-slate-400 mt-1.5 break-words">
-                              Status: <strong className="text-slate-800 dark:text-slate-200">{score.status}</strong>
-                              {score.facultyNotes && ` · Notes: "${score.facultyNotes}"`}
+                          <div className="min-w-0 space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="inline-block text-xs font-mono font-bold px-2 py-0.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded border border-slate-200 dark:border-slate-700">
+                                {score.subject.code}
+                              </span>
+                              <span className="inline-block text-xs font-semibold px-2.5 py-0.5 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 rounded border border-blue-200 dark:border-blue-800">
+                                {score.subject.name}
+                              </span>
+                              <span className="inline-block text-[11px] font-medium px-2 py-0.5 bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-400 rounded border border-slate-200 dark:border-slate-700">
+                                {score.subject.type}
+                              </span>
+                              <span className={`inline-block text-[11px] font-semibold px-2 py-0.5 rounded border ${statusBadgeClass}`}>
+                                {score.status}
+                              </span>
+                            </div>
+
+                            <div className="text-xs text-slate-600 dark:text-slate-400 break-words">
+                              {score.facultyNotes ? (
+                                <span>Faculty Notes: &ldquo;{score.facultyNotes}&rdquo;</span>
+                              ) : redistributedNames.length > 0 ? (
+                                <span>
+                                  {redistributedNames.join(', ')} N/A — remaining weights redistributed proportionally to 5.00 marks · Updated {score.lastUpdated}
+                                </span>
+                              ) : (
+                                <span>
+                                  All 5 rubric components active · Updated {score.lastUpdated}
+                                </span>
+                              )}
                             </div>
                           </div>
-                          <div className="flex flex-wrap items-baseline gap-2 shrink-0">
-                            <span className={`text-2xl font-bold font-mono ${isBelow ? 'text-rose-600 dark:text-rose-400' : 'text-indigo-700 dark:text-indigo-400'}`}>
-                              {score.provisionalScore.toFixed(2)} / 5.00
-                            </span>
-                            {isBelow && (
-                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950/70 text-rose-800 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
-                                Below {systemSettings.lowParticipationThresholdPercent ?? 60}%
+
+                          <div className="flex flex-col sm:items-end gap-1 shrink-0">
+                            <div className="flex flex-wrap items-baseline gap-2">
+                              <span className={`text-2xl font-bold font-mono ${isBelow ? 'text-rose-600 dark:text-rose-400' : 'text-indigo-700 dark:text-indigo-400'}`}>
+                                {score.provisionalScore.toFixed(2)} / 5.00
                               </span>
-                            )}
+                              {isBelow && (
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950/70 text-rose-800 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
+                                  Below {thresholdPercent}%
+                                </span>
+                              )}
+                            </div>
+                            <div className="w-36 h-1.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
+                              <div
+                                className={`h-full rounded-full ${isBelow ? 'bg-rose-500' : 'bg-indigo-600 dark:bg-indigo-400'}`}
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
                           </div>
                         </div>
 
@@ -2451,40 +3201,98 @@ const MEDIAN_LIMIT = 0.78;
                           <div className="p-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 rounded-lg">
                             <span className="text-slate-500 dark:text-slate-400">Assignments</span>
                             <div className="font-bold text-slate-900 dark:text-slate-100 font-mono mt-0.5">
-                              {(score.assignmentScoreNormalized * score.effectiveWeights.assignmentWeight).toFixed(2)} / {score.effectiveWeights.assignmentWeight.toFixed(2)}
+                              {score.naFlags.assignment
+                                ? 'N/A'
+                                : `${score.breakdown.assignment.toFixed(2)} / ${score.effectiveWeights.assignmentWeight.toFixed(2)}`}
+                            </div>
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1">
+                              {score.naFlags.assignment
+                                ? 'Weight redistributed'
+                                : score.source === 'recorded'
+                                  ? `${Math.round(score.assignmentScoreNormalized * 100)}% evaluated`
+                                  : score.activityCounts.assignmentsTotal > 0
+                                    ? `${score.activityCounts.assignmentsSubmitted}/${score.activityCounts.assignmentsTotal} submitted`
+                                    : 'Pending activity'}
                             </div>
                           </div>
+
                           <div className="p-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 rounded-lg">
                             <span className="text-slate-500 dark:text-slate-400">Quizzes</span>
                             <div className="font-bold text-slate-900 dark:text-slate-100 font-mono mt-0.5">
-                              {(score.quizScoreNormalized * score.effectiveWeights.quizWeight).toFixed(2)} / {score.effectiveWeights.quizWeight.toFixed(2)}
+                              {score.naFlags.quiz
+                                ? 'N/A'
+                                : `${score.breakdown.quiz.toFixed(2)} / ${score.effectiveWeights.quizWeight.toFixed(2)}`}
+                            </div>
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1">
+                              {score.naFlags.quiz
+                                ? 'Weight redistributed'
+                                : score.source === 'recorded'
+                                  ? `${Math.round(score.quizScoreNormalized * 100)}% evaluated`
+                                  : score.activityCounts.quizzesTotal > 0
+                                    ? `${score.activityCounts.quizzesAttempted}/${score.activityCounts.quizzesTotal} taken`
+                                    : 'Pending activity'}
                             </div>
                           </div>
+
                           <div className="p-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 rounded-lg">
                             <span className="text-slate-500 dark:text-slate-400">Coding Lab</span>
                             <div className="font-bold text-slate-900 dark:text-slate-100 font-mono mt-0.5">
-                              {score.naFlags.coding ? 'N/A' : `${(score.codingScoreNormalized * score.effectiveWeights.codingWeight).toFixed(2)} / ${score.effectiveWeights.codingWeight.toFixed(2)}`}
+                              {score.naFlags.coding
+                                ? 'N/A'
+                                : `${score.breakdown.coding.toFixed(2)} / ${score.effectiveWeights.codingWeight.toFixed(2)}`}
+                            </div>
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1">
+                              {score.naFlags.coding
+                                ? 'Weight redistributed'
+                                : score.source === 'recorded'
+                                  ? `${Math.round(score.codingScoreNormalized * 100)}% evaluated`
+                                  : score.activityCounts.codingTotal > 0
+                                    ? `${score.activityCounts.codingSubmitted}/${score.activityCounts.codingTotal} passed`
+                                    : 'Pending activity'}
                             </div>
                           </div>
+
                           <div className="p-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 rounded-lg">
                             <span className="text-slate-500 dark:text-slate-400">Discussion</span>
                             <div className="font-bold text-slate-900 dark:text-slate-100 font-mono mt-0.5">
-                              {(score.discussionScoreNormalized * score.effectiveWeights.discussionWeight).toFixed(2)} / {score.effectiveWeights.discussionWeight.toFixed(2)}
+                              {score.naFlags.discussion
+                                ? 'N/A'
+                                : `${score.breakdown.discussion.toFixed(2)} / ${score.effectiveWeights.discussionWeight.toFixed(2)}`}
+                            </div>
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1">
+                              {score.naFlags.discussion
+                                ? 'Weight redistributed'
+                                : score.source === 'recorded'
+                                  ? `${Math.round(score.discussionScoreNormalized * 100)}% evaluated`
+                                  : score.activityCounts.discussionEntries > 0
+                                    ? `${score.activityCounts.discussionEntries} class log${score.activityCounts.discussionEntries === 1 ? '' : 's'}`
+                                    : 'Pending activity'}
                             </div>
                           </div>
+
                           <div className="p-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 rounded-lg col-span-2 sm:col-span-1">
                             <span className="text-slate-500 dark:text-slate-400">Consistency</span>
                             <div className="font-bold text-slate-900 dark:text-slate-100 font-mono mt-0.5">
-                              {(score.consistencyScoreNormalized * score.effectiveWeights.consistencyWeight).toFixed(2)} / {score.effectiveWeights.consistencyWeight.toFixed(2)}
+                              {score.naFlags.consistency
+                                ? 'N/A'
+                                : `${score.breakdown.consistency.toFixed(2)} / ${score.effectiveWeights.consistencyWeight.toFixed(2)}`}
+                            </div>
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1">
+                              {score.naFlags.consistency
+                                ? 'Weight redistributed'
+                                : score.activityCounts.attendanceTotal > 0
+                                  ? `${score.activityCounts.attendanceAttended}/${score.activityCounts.attendanceTotal} attended`
+                                  : `${Math.round(score.consistencyScoreNormalized * 100)}% evaluated`}
                             </div>
                           </div>
                         </div>
                       </div>
                     );
                   })}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* TAB 10: ATTENDANCE CORRECTION REQUESTS */}
           {activeTab === 'correction_request' && (

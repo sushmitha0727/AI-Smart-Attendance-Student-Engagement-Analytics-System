@@ -138,6 +138,50 @@ service cloud.firestore {
       allow read, write: if true;
     }
 
+    match /classParticipationEntries/{entryId} {
+      allow read: if true;
+      allow create, update: if !isStudent() &&
+        request.resource.data.studentId is string &&
+        request.resource.data.sectionId is string &&
+        request.resource.data.subjectId is string &&
+        request.resource.data.date is string &&
+        request.resource.data.points is number &&
+        request.resource.data.points >= 0 &&
+        request.resource.data.points <= 5;
+      allow delete: if !isStudent();
+    }
+
+    match /teacherNotes/{noteId} {
+      allow read: if !isStudent();
+      allow create, update: if !isStudent() &&
+        request.resource.data.studentId is string &&
+        request.resource.data.facultyId is string &&
+        request.resource.data.sectionId is string &&
+        request.resource.data.content is string &&
+        request.resource.data.content.size() > 0 &&
+        request.resource.data.content.size() <= 4000;
+      allow delete: if !isStudent();
+    }
+
+    match /interventions/{interventionId} {
+      allow read: if true;
+      allow create, update: if !isStudent() &&
+        request.resource.data.studentId is string &&
+        request.resource.data.facultyId is string &&
+        request.resource.data.sectionId is string &&
+        request.resource.data.status in ['Suggested', 'In Progress', 'Completed'];
+      allow delete: if !isStudent();
+    }
+
+    match /weeklyTeachingReports/{reportId} {
+      allow read: if !isStudent();
+      allow create, update: if !isStudent() &&
+        request.resource.data.facultyId is string &&
+        request.resource.data.weekStart is string &&
+        request.resource.data.weekEnd is string;
+      allow delete: if !isStudent();
+    }
+
     match /_connection_test_/{docId} {
       allow read, write: if true;
     }

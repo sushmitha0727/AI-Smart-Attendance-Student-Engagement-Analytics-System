@@ -12,6 +12,8 @@ import {
   GraduationCap,
   Calendar,
   Heart,
+  ExternalLink,
+  MapPin,
 } from 'lucide-react';
 
 interface SettingsViewProps {
@@ -25,7 +27,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   overallStats,
   photoUrl,
 }) => {
-  const { logout, isDarkMode, setIsDarkMode } = useApp();
+  const { logout, isDarkMode, setIsDarkMode, sections, semesters, programs } = useApp();
   const [studentPhoto, setStudentPhoto] = useState<string | null>(null);
 
   useEffect(() => {
@@ -58,6 +60,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const isStudent = currentUser.role === 'student';
   const isFaculty = currentUser.role === 'faculty';
+  const studentSection = isStudent ? sections.find(s => s.id === currentUser.sectionId) : undefined;
+  const studentSemester = isStudent ? semesters.find(s => s.id === currentUser.semesterId) : undefined;
+  const studentProgram = isStudent ? programs.find(p => p.id === currentUser.programId) : undefined;
+  const studentAcademicSubtitle =
+    studentSection || studentSemester || studentProgram
+      ? [studentSection?.name, studentSemester?.name, studentProgram?.code || studentProgram?.name]
+          .filter(Boolean)
+          .join(' · ')
+      : 'Section A · 3rd Year · 5th Sem · AI&DS';
 
   return (
     <div className="space-y-4 sm:space-y-6 max-w-5xl mx-auto p-0 sm:p-2 font-sans text-slate-900 dark:text-slate-100 min-w-0">
@@ -78,7 +89,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 {currentUser.rollNumber || currentUser.employeeId || currentUser.id}
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 break-words">
-                {isStudent ? 'Section A · 3rd Year · 5th Sem · AI&DS' : isFaculty ? `${currentUser.department || 'Computer Science'} · ${currentUser.designation || 'Professor'}` : 'System Administrator'}
+                {isStudent ? studentAcademicSubtitle : isFaculty ? `${currentUser.department || 'Computer Science'} · ${currentUser.designation || 'Professor'}` : 'System Administrator'}
               </p>
             </div>
           </div>
@@ -146,46 +157,103 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           <div className="space-y-1 p-3 bg-slate-50 dark:bg-slate-800/40 rounded-lg border border-slate-200/60 dark:border-slate-800 min-w-0">
             <span className="text-slate-500 dark:text-slate-400 block font-medium">Personal Email</span>
-            <span className="text-slate-700 dark:text-slate-300 font-medium">—</span>
+            {currentUser.personalEmail ? (
+              <div className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200 min-w-0">
+                <Mail className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <span className="truncate">{currentUser.personalEmail}</span>
+              </div>
+            ) : (
+              <span className="text-slate-700 dark:text-slate-300 font-medium">—</span>
+            )}
           </div>
 
           <div className="space-y-1 p-3 bg-slate-50 dark:bg-slate-800/40 rounded-lg border border-slate-200/60 dark:border-slate-800 min-w-0">
             <span className="text-slate-500 dark:text-slate-400 block font-medium">Phone Number</span>
             <div className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200 min-w-0">
               <Phone className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-              <span className="truncate">+91 9036006837</span>
+              <span className="truncate">{currentUser.phoneNumber || '+91 9036006837'}</span>
             </div>
             <span className="inline-block px-1.5 py-0.5 text-[10px] bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300 rounded font-bold">Verified</span>
           </div>
 
           <div className="space-y-1 p-3 bg-slate-50 dark:bg-slate-800/40 rounded-lg border border-slate-200/60 dark:border-slate-800 min-w-0">
             <span className="text-slate-500 dark:text-slate-400 block font-medium">Alternate Phone</span>
-            <span className="text-slate-700 dark:text-slate-300">—</span>
+            {currentUser.alternatePhone ? (
+              <div className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200 min-w-0">
+                <Phone className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                <span className="truncate font-mono">{currentUser.alternatePhone}</span>
+              </div>
+            ) : (
+              <span className="text-slate-700 dark:text-slate-300">—</span>
+            )}
           </div>
 
           <div className="space-y-1 p-3 bg-slate-50 dark:bg-slate-800/40 rounded-lg border border-slate-200/60 dark:border-slate-800 min-w-0">
             <span className="text-slate-500 dark:text-slate-400 block font-medium">Current Address</span>
-            <span className="text-slate-700 dark:text-slate-300">—</span>
+            {currentUser.currentAddress ? (
+              <div className="flex items-start gap-1.5 font-semibold text-slate-800 dark:text-slate-200 min-w-0">
+                <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                <span className="break-words leading-relaxed">{currentUser.currentAddress}</span>
+              </div>
+            ) : (
+              <span className="text-slate-700 dark:text-slate-300">—</span>
+            )}
           </div>
 
           <div className="space-y-1 p-3 bg-slate-50 dark:bg-slate-800/40 rounded-lg border border-slate-200/60 dark:border-slate-800 min-w-0">
             <span className="text-slate-500 dark:text-slate-400 block font-medium">Permanent Address</span>
-            <span className="text-slate-700 dark:text-slate-300">—</span>
+            <span className="text-slate-700 dark:text-slate-300 break-words">{currentUser.permanentAddress || '—'}</span>
           </div>
 
           <div className="space-y-1 p-3 bg-slate-50 dark:bg-slate-800/40 rounded-lg border border-slate-200/60 dark:border-slate-800 min-w-0">
             <span className="text-slate-500 dark:text-slate-400 block font-medium">GitHub Profile</span>
-            <span className="text-slate-700 dark:text-slate-300">—</span>
+            {currentUser.githubUrl && /^https?:\/\//i.test(currentUser.githubUrl) ? (
+              <a
+                href={currentUser.githubUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-start gap-1.5 font-semibold text-indigo-600 dark:text-indigo-400 hover:underline break-all"
+              >
+                <span>{currentUser.githubUrl}</span>
+                <ExternalLink className="w-3 h-3 shrink-0 mt-0.5" />
+              </a>
+            ) : (
+              <span className="text-slate-700 dark:text-slate-300">—</span>
+            )}
           </div>
 
           <div className="space-y-1 p-3 bg-slate-50 dark:bg-slate-800/40 rounded-lg border border-slate-200/60 dark:border-slate-800 min-w-0">
             <span className="text-slate-500 dark:text-slate-400 block font-medium">LinkedIn Profile</span>
-            <span className="text-slate-700 dark:text-slate-300">—</span>
+            {currentUser.linkedinUrl && /^https?:\/\//i.test(currentUser.linkedinUrl) ? (
+              <a
+                href={currentUser.linkedinUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-start gap-1.5 font-semibold text-indigo-600 dark:text-indigo-400 hover:underline break-all"
+              >
+                <span>{currentUser.linkedinUrl}</span>
+                <ExternalLink className="w-3 h-3 shrink-0 mt-0.5" />
+              </a>
+            ) : (
+              <span className="text-slate-700 dark:text-slate-300">—</span>
+            )}
           </div>
 
           <div className="space-y-1 p-3 bg-slate-50 dark:bg-slate-800/40 rounded-lg border border-slate-200/60 dark:border-slate-800 min-w-0">
             <span className="text-slate-500 dark:text-slate-400 block font-medium">Portfolio / Website</span>
-            <span className="text-slate-700 dark:text-slate-300">—</span>
+            {currentUser.portfolioUrl && /^https?:\/\//i.test(currentUser.portfolioUrl) ? (
+              <a
+                href={currentUser.portfolioUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-start gap-1.5 font-semibold text-indigo-600 dark:text-indigo-400 hover:underline break-all"
+              >
+                <span>{currentUser.portfolioUrl}</span>
+                <ExternalLink className="w-3 h-3 shrink-0 mt-0.5" />
+              </a>
+            ) : (
+              <span className="text-slate-700 dark:text-slate-300">—</span>
+            )}
           </div>
         </div>
       </div>
@@ -200,15 +268,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="space-y-3 text-xs">
             <div className="flex justify-between gap-2 py-2 border-b border-slate-100 dark:border-slate-800">
               <span className="text-slate-500 dark:text-slate-400">Date of Birth</span>
-              <span className="font-semibold text-slate-800 dark:text-slate-200">—</span>
+              <span className="font-semibold text-slate-800 dark:text-slate-200 font-mono">
+                {currentUser.dateOfBirth || '—'}
+              </span>
             </div>
             <div className="flex justify-between gap-2 py-2 border-b border-slate-100 dark:border-slate-800">
               <span className="text-slate-500 dark:text-slate-400">Gender</span>
-              <span className="font-semibold text-slate-800 dark:text-slate-200 uppercase">{isStudent ? 'FEMALE' : 'NOT SPECIFIED'}</span>
+              <span className="font-semibold text-slate-800 dark:text-slate-200 uppercase">
+                {currentUser.gender || (isStudent ? 'FEMALE' : 'NOT SPECIFIED')}
+              </span>
             </div>
             <div className="flex justify-between gap-2 py-2 border-b border-slate-100 dark:border-slate-800">
               <span className="text-slate-500 dark:text-slate-400">Blood Group</span>
-              <span className="font-semibold text-slate-800 dark:text-slate-200">—</span>
+              <span className="font-semibold text-slate-800 dark:text-slate-200">
+                {currentUser.bloodGroup || '—'}
+              </span>
             </div>
             <div className="flex justify-between gap-2 py-2">
               <span className="text-slate-500 dark:text-slate-400">Nationality</span>
@@ -225,15 +299,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="space-y-3 text-xs">
             <div className="flex justify-between gap-2 py-2 border-b border-slate-100 dark:border-slate-800">
               <span className="text-slate-500 dark:text-slate-400">Primary Father / Guardian</span>
-              <span className="font-semibold text-slate-800 dark:text-slate-200">—</span>
+              <span className="font-semibold text-slate-800 dark:text-slate-200">
+                {currentUser.fatherName || '—'}
+              </span>
             </div>
             <div className="flex justify-between gap-2 py-2 border-b border-slate-100 dark:border-slate-800">
               <span className="text-slate-500 dark:text-slate-400">Mother / Guardian</span>
-              <span className="font-semibold text-slate-800 dark:text-slate-200">—</span>
+              <span className="font-semibold text-slate-800 dark:text-slate-200">
+                {currentUser.motherName || '—'}
+              </span>
             </div>
             <div className="flex justify-between gap-2 py-2">
               <span className="text-slate-500 dark:text-slate-400">Emergency Contact</span>
-              <span className="font-semibold text-slate-800 dark:text-slate-200">—</span>
+              <span className="font-semibold text-slate-800 dark:text-slate-200 font-mono">
+                {currentUser.emergencyContact || '—'}
+              </span>
             </div>
           </div>
         </div>

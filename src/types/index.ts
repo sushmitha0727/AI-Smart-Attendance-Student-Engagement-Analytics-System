@@ -29,6 +29,21 @@ export interface User {
   attendanceRefAt?: string;
   attendanceRefLocked?: boolean;
   attendanceRefConsent?: boolean;
+  // Basic Information, Personal Details & Guardians
+  personalEmail?: string;
+  phoneNumber?: string;
+  alternatePhone?: string;
+  currentAddress?: string;
+  permanentAddress?: string;
+  githubUrl?: string;
+  linkedinUrl?: string;
+  portfolioUrl?: string;
+  dateOfBirth?: string;
+  gender?: string;
+  bloodGroup?: string;
+  fatherName?: string;
+  motherName?: string;
+  emergencyContact?: string;
 }
 
 export interface AcademicYear {
@@ -116,6 +131,11 @@ export interface AttendanceSession {
   geofenceRadius?: number; // meters
   facultyLatitude?: number;
   facultyLongitude?: number;
+  wifiRestrictionEnabled?: boolean;
+  facultyNetworkIp?: string;
+  facultyNetworkSubnet?: string;
+  wifiNetworkLabel?: string;
+  wifiMatchMode?: 'exact_ip' | 'subnet_24';
 }
 
 export type AttendanceStatus = 'Present' | 'Absent' | 'Late' | 'Excused';
@@ -134,6 +154,11 @@ export interface AttendanceRecord {
   rejectionReason?: string;
   distanceMeters?: number;
   locationVerified?: boolean;
+  wifiVerified?: boolean;
+  studentNetworkIp?: string;
+  wifiNetworkLabel?: string;
+  faceMatchLocked?: boolean;
+  faceMismatchAttempts?: number;
 }
 
 export interface AttendanceCorrectionLog {
@@ -242,15 +267,32 @@ export interface CodingSubmission {
   feedback?: string;
 }
 
+export interface ParticipationActivities {
+  questionsAsked: number;
+  questionsAnswered: number;
+  discussionParticipation: boolean;
+  groupActivityParticipation: boolean;
+  quizParticipation: boolean;
+  classroomActivitiesCompleted: boolean;
+}
+
+export type ParticipationLevel = 'High' | 'Moderate' | 'Low';
+
 export interface ClassParticipationEntry {
   id: string;
   subjectId: string;
   sectionId: string;
   studentId: string;
+  facultyId?: string;
   date: string;
   category: 'Question' | 'Answer' | 'Discussion' | 'Activity' | 'Poll';
   points: number; // 1 to 5
+  score?: number; // 0 to 10
+  level?: ParticipationLevel;
+  activities?: ParticipationActivities;
   facultyNotes: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export type EngagementLevel = 'High' | 'Medium' | 'Low' | 'Insufficient evidence';
@@ -350,8 +392,59 @@ export interface Intervention {
   notes: string;
   suggestedAction: string;
   outcomeNotes?: string;
+  followUpDate?: string;
+  progressAfterIntervention?: string;
   createdAt: string;
   updatedAt?: string;
+}
+
+export interface TeacherNote {
+  id: string;
+  studentId: string;
+  facultyId: string;
+  facultyName: string;
+  sectionId: string;
+  subjectId?: string;
+  category: 'Observation' | 'Concern' | 'Praise' | 'Follow-up';
+  content: string;
+  date: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface WeeklyTeachingReport {
+  id: string;
+  facultyId: string;
+  facultyName: string;
+  weekStart: string;
+  weekEnd: string;
+  averageAttendancePercent: number;
+  attendanceDelta: number;
+  averageEngagementScore: number;
+  engagementDelta: number;
+  assignmentCompletionPercent: number | null;
+  averageParticipationScore: number;
+  studentsRequiringAttentionCount: number;
+  mostEngagedClass: string;
+  lowestAttendanceClass: string;
+  summary: string;
+  suggestedActions: string[];
+  classBreakdown: Array<{
+    sectionId: string;
+    sectionName: string;
+    subjectName: string;
+    attendancePercent: number;
+    engagementScore: number;
+    participationAvg: number;
+    studentCount: number;
+  }>;
+  studentConcerns: Array<{
+    studentId: string;
+    studentName: string;
+    sectionName: string;
+    reason: string;
+  }>;
+  generatedAt: string;
 }
 
 export interface ParticipationAlertAction {
@@ -424,5 +517,8 @@ export interface SystemSettings {
   dataRetentionDays: number;
   rubricWeights: ParticipationScoreRubric;
   lowParticipationThresholdPercent: number; // Default 60 (%)
+  enforceSameWifiByDefault?: boolean;
+  wifiMatchMode?: 'exact_ip' | 'subnet_24';
+  allowedCampusWifiCidrs?: string[];
 }
 

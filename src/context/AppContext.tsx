@@ -27,6 +27,8 @@ import {
   AttendanceStatus,
   CourseMaterial,
   GroupProject,
+  TeacherNote,
+  WeeklyTeachingReport,
 } from '../types';
 import {
   SEED_ACADEMIC_YEARS,
@@ -54,23 +56,35 @@ import {
   DEFAULT_SYSTEM_SETTINGS,
   SEED_COURSE_MATERIALS,
   SEED_GROUP_PROJECTS,
+  SEED_TEACHER_NOTES,
 } from '../data/seedData';
 import {
   generateDynamicQrToken,
   calculateParticipationScore,
   validateAttendanceScan,
   checkAndGenerateParticipationAlerts,
+  MAX_FACE_MATCH_ATTEMPTS,
+  evaluateFaceMatchLockout,
+  FaceMatchLockoutStatus,
 } from '../utils/academicCalculations';
 import { doc, setDoc, updateDoc } from 'firebase/firestore';
-import { testFirestoreConnection, db } from '../firebase/config';
+import { testFirestoreConnection, db, isFirestoreQuotaCircuitOpen } from '../firebase/config';
 import {
   isFirestoreEmpty,
   seedFirestoreDatabase,
   saveStudentToFirestore,
   saveFacultyToFirestore,
+  saveAttendanceSessionToFirestore,
   saveAttendanceRecordToFirestore,
+  saveParticipationEntryToFirestore,
+  saveTeacherNoteToFirestore,
+  saveInterventionToFirestore,
+  saveWeeklyReportToFirestore,
+  isTeacherAuthorizedForSection,
   subscribeCollection,
 } from '../services/firestoreService';
+import { fetchCurrentNetworkContext } from '../services/networkService';
+import { getNetworkSubnet } from '../utils/networkVerification';
 import {
   loginWithFirebase,
   logoutFromFirebase,
@@ -112,6 +126,7 @@ interface AppContextType {
   attendanceSessions: AttendanceSession[];
   attendanceRecords: AttendanceRecord[];
   attendanceCorrectionLogs: AttendanceCorrectionLog[];
+  faceMatchAttempts: Record<string, number>;
 
   // Academic assessments
   assignments: Assignment[];
@@ -125,6 +140,8 @@ interface AppContextType {
 
   // Interventions & Communications
   interventions: Intervention[];
+  teacherNotes: TeacherNote[];
+  weeklyReports: WeeklyTeachingReport[];
   notices: Notice[];
   correctionRequests: CorrectionRequest[];
   systemSettings: SystemSettings;
@@ -145,7 +162,14 @@ interface AppContextType {
     geofenceEnabled?: boolean,
     geofenceRadius?: number,
     facultyLatitude?: number,
-    facultyLongitude?: number
+    facultyLongitude?: number,
+    wifiOptions?: {
+      wifiRestrictionEnabled?: boolean;
+      facultyNetworkIp?: string;
+      facultyNetworkSubnet?: string;
+      wifiNetworkLabel?: string;
+      wifiMatchMode?: 'exact_ip' | 'subnet_24';
+    }
   ) => AttendanceSession;
   closeAttendanceSession: (sessionId: string) => void;
   processStudentScan: (params: {
@@ -154,7 +178,16 @@ interface AppContextType {
     scannedToken: string;
     studentLatitude?: number;
     studentLongitude?: number;
+    studentNetworkIp?: string;
+    serverWifiVerified?: boolean;
+    serverWifiReason?: string;
   }) => { success: boolean; message: string; record?: AttendanceRecord };
+  getFaceMatchStatus: (studentId: string, sessionId?: string) => FaceMatchLockoutStatus;
+  recordFaceMatchFailure: (params: {
+    student: User;
+    sessionId?: string;
+    reason?: string;
+  }) => FaceMatchLockoutStatus;
   correctAttendance: (params: {
     recordId: string;
     newStatus: AttendanceStatus;
@@ -168,11 +201,20 @@ interface AppContextType {
   submitQuizAttempt: (attempt: Omit<QuizAttempt, 'id' | 'attemptedAt'>) => void;
   createCodingTest: (test: Omit<CodingTest, 'id' | 'createdAt'>) => void;
   submitCodingSolution: (subm: Omit<CodingSubmission, 'id' | 'submittedAt'>) => void;
-  recordClassParticipation: (entry: Omit<ClassParticipationEntry, 'id'>) => void;
+  recordClassParticipation: (entry: Omit<ClassParticipationEntry, 'id'>) => ClassParticipationEntry;
+  updateClassParticipation: (id: string, updates: Partial<ClassParticipationEntry>) => void;
   approveParticipationScore: (scoreId: string, approvedScore: number, facultyNotes?: string, reason?: string) => void;
   toggleActivityNa: (scoreId: string, activityKey: 'coding' | 'quiz' | 'assignment' | 'discussion') => void;
-  createIntervention: (intv: Omit<Intervention, 'id' | 'createdAt'>) => void;
+  createIntervention: (intv: Omit<Intervention, 'id' | 'createdAt'>) => Intervention;
   updateIntervention: (id: string, updates: Partial<Intervention>) => void;
+  addTeacherNote: (note: Omit<TeacherNote, 'id' | 'createdAt'>) => Promise<TeacherNote>;
+  updateTeacherNote: (
+    id: string,
+    updates: Partial<Pick<TeacherNote, 'content' | 'category' | 'subjectId' | 'date'>>
+  ) => Promise<TeacherNote | null>;
+  saveWeeklyReport: (
+    report: Omit<WeeklyTeachingReport, 'id' | 'generatedAt'>
+  ) => Promise<WeeklyTeachingReport>;
   createNotice: (notice: Omit<Notice, 'id' | 'createdAt'>) => void;
   dismissNotice: (noticeId: string) => void;
   markNoticeRead: (noticeId: string) => void;
@@ -243,6 +285,18 @@ function getInitialState<T>(key: string, fallback: T): T {
   }
 }
 
+function mergeMissingSeedRecords<T extends { id: string }>(existing: T[], seeds: T[]): T[] {
+  const seenIds = new Set(existing.map(item => item.id));
+  const missing = seeds.filter(seed => !seenIds.has(seed.id));
+  return missing.length > 0 ? [...existing, ...missing] : existing;
+}
+
+function getMergedInitialState<T extends { id: string }>(key: string, seedFallback: T[]): T[] {
+  const loaded = getInitialState<T[]>(key, seedFallback);
+  if (!Array.isArray(loaded)) return seedFallback;
+  return mergeMissingSeedRecords(loaded, seedFallback);
+}
+
 function getInitialPrograms(): Program[] {
   try {
     const item = localStorage.getItem(STORAGE_PREFIX + 'programs');
@@ -266,8 +320,109 @@ function getInitialPrograms(): Program[] {
   }
 }
 
+function mergeSeedUserProfileDefaults(userList: User[]): User[] {
+  const seedById = new Map(SEED_USERS.map(u => [u.id, u]));
+  const merged = userList.map(u => {
+    const seed = seedById.get(u.id);
+    if (!seed) return u;
+    return {
+      ...u,
+      employeeId: u.employeeId || seed.employeeId,
+      password: u.password || seed.password,
+      yearOfStudy: u.yearOfStudy ?? seed.yearOfStudy,
+      registeredFacePhotoUrl: u.registeredFacePhotoUrl || seed.registeredFacePhotoUrl,
+      faceConsentGiven: u.faceConsentGiven ?? seed.faceConsentGiven,
+      personalEmail: u.personalEmail || seed.personalEmail,
+      phoneNumber: u.phoneNumber || seed.phoneNumber,
+      alternatePhone: u.alternatePhone || seed.alternatePhone,
+      currentAddress: u.currentAddress || seed.currentAddress,
+      permanentAddress: u.permanentAddress || seed.permanentAddress,
+      githubUrl: u.githubUrl || seed.githubUrl,
+      linkedinUrl: u.linkedinUrl || seed.linkedinUrl,
+      portfolioUrl: u.portfolioUrl || seed.portfolioUrl,
+      dateOfBirth: u.dateOfBirth || seed.dateOfBirth,
+      gender: u.gender || seed.gender,
+      bloodGroup: u.bloodGroup || seed.bloodGroup,
+      fatherName: u.fatherName || seed.fatherName,
+      motherName: u.motherName || seed.motherName,
+      emergencyContact: u.emergencyContact || seed.emergencyContact,
+    };
+  });
+
+  // Append any newly added seed users (e.g., expanded 2nd Year - A students) not yet in localStorage
+  const existingIds = new Set(merged.map(u => u.id));
+  const existingRolls = new Set(
+    merged
+      .filter(u => u.role === 'student' && u.rollNumber)
+      .map(u => u.rollNumber!.trim().toUpperCase())
+  );
+  SEED_USERS.forEach(seed => {
+    const rollKey = seed.rollNumber?.trim().toUpperCase();
+    const hasId = existingIds.has(seed.id);
+    const hasRoll = seed.role === 'student' && rollKey ? existingRolls.has(rollKey) : false;
+    if (!hasId && !hasRoll) {
+      merged.push({ ...seed });
+      existingIds.add(seed.id);
+      if (rollKey) existingRolls.add(rollKey);
+    }
+  });
+
+  // Ensure Faculty ID FAC301 (ramesh.kumar@univ.edu) is present with employeeId and password
+  const seedRamesh = seedById.get('fac-ramesh');
+  const rameshIndex = merged.findIndex(
+    u =>
+      u.id === 'fac-ramesh' ||
+      (u.email && u.email.toLowerCase() === 'ramesh.kumar@univ.edu') ||
+      (u.employeeId && u.employeeId.toUpperCase() === 'FAC301')
+  );
+  if (rameshIndex === -1 && seedRamesh) {
+    merged.push({ ...seedRamesh });
+  } else if (rameshIndex !== -1 && seedRamesh) {
+    merged[rameshIndex] = {
+      ...merged[rameshIndex],
+      email: merged[rameshIndex].email || seedRamesh.email,
+      employeeId: merged[rameshIndex].employeeId || seedRamesh.employeeId,
+      password: merged[rameshIndex].password || seedRamesh.password,
+    };
+  }
+
+  // Ensure Aarav Sharma (2024CS01) is present and placed in the same class as Priya Patel
+  const priyaPrimary =
+    merged.find(u => u.id === 'stud-priya') ||
+    merged.find(u => u.role === 'student' && u.name.toLowerCase().trim() === 'priya patel');
+  const seedAarav = seedById.get('stud-aarav');
+  const aaravIndex = merged.findIndex(
+    u => u.id === 'stud-aarav' || (u.rollNumber && u.rollNumber.toUpperCase() === '2024CS01')
+  );
+
+  if (aaravIndex === -1 && seedAarav) {
+    merged.push({
+      ...seedAarav,
+      programId: priyaPrimary?.programId || seedAarav.programId,
+      semesterId: priyaPrimary?.semesterId || seedAarav.semesterId,
+      sectionId: priyaPrimary?.sectionId || seedAarav.sectionId,
+      academicYearId: priyaPrimary?.academicYearId || seedAarav.academicYearId,
+    });
+  } else if (aaravIndex !== -1 && priyaPrimary?.sectionId) {
+    const currentAarav = merged[aaravIndex];
+    if (currentAarav.sectionId !== priyaPrimary.sectionId) {
+      merged[aaravIndex] = {
+        ...currentAarav,
+        programId: priyaPrimary.programId || currentAarav.programId,
+        semesterId: priyaPrimary.semesterId || currentAarav.semesterId,
+        sectionId: priyaPrimary.sectionId,
+        academicYearId: priyaPrimary.academicYearId || currentAarav.academicYearId,
+      };
+    }
+  }
+
+  return merged;
+}
+
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [users, setUsers] = useState<User[]>(() => getInitialState('users', SEED_USERS));
+  const [users, setUsers] = useState<User[]>(() =>
+    mergeSeedUserProfileDefaults(getInitialState('users', SEED_USERS))
+  );
   const [currentUser, setCurrentUser] = useState<User>(() => {
     const storedUserId = localStorage.getItem(STORAGE_PREFIX + 'currentUserId');
     const found = users.find(u => u.id === storedUserId);
@@ -300,24 +455,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [timetableSlots, setTimetableSlots] = useState<TimetableSlot[]>(() => getInitialState('timetableSlots', SEED_TIMETABLE));
 
   const [attendanceSessions, setAttendanceSessions] = useState<AttendanceSession[]>(() => getInitialState('attendanceSessions', SEED_ATTENDANCE_SESSIONS));
-  const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>(() => getInitialState('attendanceRecords', SEED_ATTENDANCE_RECORDS));
+  const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>(() => getMergedInitialState('attendanceRecords', SEED_ATTENDANCE_RECORDS));
   const [attendanceCorrectionLogs, setAttendanceCorrectionLogs] = useState<AttendanceCorrectionLog[]>(() => getInitialState('attendanceCorrectionLogs', SEED_CORRECTIONS_LOG));
+  const [faceMatchAttempts, setFaceMatchAttempts] = useState<Record<string, number>>(() => getInitialState('faceMatchAttempts', {}));
 
   const [assignments, setAssignments] = useState<Assignment[]>(() => getInitialState('assignments', SEED_ASSIGNMENTS));
-  const [assignmentSubmissions, setAssignmentSubmissions] = useState<AssignmentSubmission[]>(() => getInitialState('assignmentSubmissions', SEED_ASSIGNMENT_SUBMISSIONS));
+  const [assignmentSubmissions, setAssignmentSubmissions] = useState<AssignmentSubmission[]>(() => getMergedInitialState('assignmentSubmissions', SEED_ASSIGNMENT_SUBMISSIONS));
   const [quizzes, setQuizzes] = useState<Quiz[]>(() => getInitialState('quizzes', SEED_QUIZZES));
-  const [quizAttempts, setQuizAttempts] = useState<QuizAttempt[]>(() => getInitialState('quizAttempts', SEED_QUIZ_ATTEMPTS));
+  const [quizAttempts, setQuizAttempts] = useState<QuizAttempt[]>(() => getMergedInitialState('quizAttempts', SEED_QUIZ_ATTEMPTS));
   const [codingTests, setCodingTests] = useState<CodingTest[]>(() => getInitialState('codingTests', SEED_CODING_TESTS));
-  const [codingSubmissions, setCodingSubmissions] = useState<CodingSubmission[]>(() => getInitialState('codingSubmissions', SEED_CODING_SUBMISSIONS));
-  const [classParticipationEntries, setClassParticipationEntries] = useState<ClassParticipationEntry[]>(() => getInitialState('classParticipationEntries', SEED_PARTICIPATION_ENTRIES));
-  const [participationScores, setParticipationScores] = useState<ParticipationScore[]>(() => getInitialState('participationScores', SEED_PARTICIPATION_SCORES));
+  const [codingSubmissions, setCodingSubmissions] = useState<CodingSubmission[]>(() => getMergedInitialState('codingSubmissions', SEED_CODING_SUBMISSIONS));
+  const [classParticipationEntries, setClassParticipationEntries] = useState<ClassParticipationEntry[]>(() => getMergedInitialState('classParticipationEntries', SEED_PARTICIPATION_ENTRIES));
+  const [participationScores, setParticipationScores] = useState<ParticipationScore[]>(() => getMergedInitialState('participationScores', SEED_PARTICIPATION_SCORES));
 
-  const [interventions, setInterventions] = useState<Intervention[]>(() => getInitialState('interventions', SEED_INTERVENTIONS));
+  const [interventions, setInterventions] = useState<Intervention[]>(() => getMergedInitialState('interventions', SEED_INTERVENTIONS));
+  const [teacherNotes, setTeacherNotes] = useState<TeacherNote[]>(() => getMergedInitialState('teacherNotes', SEED_TEACHER_NOTES));
+  const [weeklyReports, setWeeklyReports] = useState<WeeklyTeachingReport[]>(() => getInitialState('weeklyReports', []));
   const [notices, setNotices] = useState<Notice[]>(() => getInitialState('notices', SEED_NOTICES));
   const [correctionRequests, setCorrectionRequests] = useState<CorrectionRequest[]>(() => getInitialState('correctionRequests', SEED_CORRECTION_REQUESTS));
   const [systemSettings, setSystemSettings] = useState<SystemSettings>(() => getInitialState('systemSettings', DEFAULT_SYSTEM_SETTINGS));
-  const [courseMaterials, setCourseMaterials] = useState<CourseMaterial[]>(() => getInitialState('courseMaterials', SEED_COURSE_MATERIALS));
-  const [groupProjects, setGroupProjects] = useState<GroupProject[]>(() => getInitialState('groupProjects', SEED_GROUP_PROJECTS));
+  const [courseMaterials, setCourseMaterials] = useState<CourseMaterial[]>(() => getMergedInitialState('courseMaterials', SEED_COURSE_MATERIALS));
+  const [groupProjects, setGroupProjects] = useState<GroupProject[]>(() => getMergedInitialState('groupProjects', SEED_GROUP_PROJECTS));
 
   // Firebase Real-time Connection State
   const [firebaseConnected, setFirebaseConnected] = useState<boolean>(true);
@@ -325,7 +483,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [firebaseError, setFirebaseError] = useState<string | null>(null);
 
   const recheckFirebaseConnection = async () => {
-    const res = await testFirestoreConnection();
+    const res = await testFirestoreConnection({ force: true });
     setFirebaseConnected(res.connected);
     setFirebaseLatency(res.latencyMs);
     setFirebaseError(res.error || null);
@@ -334,6 +492,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // On mount: validate Firebase connection & seed demo data if Firestore is empty
   useEffect(() => {
     let active = true;
+    let unsubs: Array<() => void> = [];
 
     const bootstrapFirebase = async () => {
       const res = await testFirestoreConnection();
@@ -342,10 +501,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setFirebaseLatency(res.latencyMs);
       setFirebaseError(res.error || null);
 
-      if (res.connected) {
+      if (res.connected && !res.quotaExceeded && !isFirestoreQuotaCircuitOpen()) {
         try {
           const empty = await isFirestoreEmpty();
-          if (empty && active) {
+          if (empty && active && !isFirestoreQuotaCircuitOpen()) {
             console.log('Firestore is empty. Seeding demo academic dataset...');
             await seedFirestoreDatabase({
               users,
@@ -374,6 +533,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           console.warn('Firestore seeding check notice:', seedErr?.message);
         }
 
+        if (!active || isFirestoreQuotaCircuitOpen()) return;
+
         // Live real-time subscription for students/faculty/users
         const unsubUsers = subscribeCollection<User>('users', remoteUsers => {
           if (remoteUsers && remoteUsers.length > 0) {
@@ -385,7 +546,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   map.get(p.id)!.password = p.password;
                 }
               });
-              return Array.from(map.values());
+              return mergeSeedUserProfileDefaults(Array.from(map.values()));
+            });
+          }
+        });
+
+        // Live real-time subscription for attendance sessions (enables cross-device same-Wi-Fi sync)
+        const unsubSessions = subscribeCollection<AttendanceSession>('attendanceSessions', remoteSessions => {
+          if (remoteSessions && remoteSessions.length > 0) {
+            setAttendanceSessions(prev => {
+              const map = new Map<string, AttendanceSession>();
+              prev.forEach(s => map.set(s.id, s));
+              remoteSessions.forEach(remote => {
+                const existing = map.get(remote.id);
+                map.set(remote.id, {
+                  ...existing,
+                  ...remote,
+                  // Preserve locally bound IP if remote seeded doc did not have one yet
+                  facultyNetworkIp: remote.facultyNetworkIp || existing?.facultyNetworkIp,
+                  facultyNetworkSubnet: remote.facultyNetworkSubnet || existing?.facultyNetworkSubnet,
+                });
+              });
+              return Array.from(map.values()).sort((a, b) => (b.sessionStartedAt || 0) - (a.sessionStartedAt || 0));
             });
           }
         });
@@ -393,14 +575,90 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         // Live real-time subscription for attendance records
         const unsubAttendance = subscribeCollection<AttendanceRecord>('attendanceRecords', remoteRecords => {
           if (remoteRecords && remoteRecords.length > 0) {
-            setAttendanceRecords(remoteRecords);
+            setAttendanceRecords(prev => {
+              const map = new Map<string, AttendanceRecord>();
+              prev.forEach(r => map.set(r.id, r));
+              remoteRecords.forEach(r => map.set(r.id, r));
+              return mergeMissingSeedRecords(Array.from(map.values()), SEED_ATTENDANCE_RECORDS);
+            });
           }
         });
 
-        return () => {
-          unsubUsers();
-          unsubAttendance();
-        };
+        // Live real-time subscription for classroom participation entries
+        const unsubParticipation = subscribeCollection<ClassParticipationEntry>(
+          'classParticipationEntries',
+          remoteEntries => {
+            if (remoteEntries && remoteEntries.length > 0) {
+              setClassParticipationEntries(prev => {
+                const map = new Map<string, ClassParticipationEntry>();
+                prev.forEach(item => map.set(item.id, item));
+                remoteEntries.forEach(item => map.set(item.id, item));
+                return Array.from(map.values()).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+              });
+            }
+          }
+        );
+
+        // Live real-time subscription for teacher notes
+        const unsubTeacherNotes = subscribeCollection<TeacherNote>(
+          'teacherNotes',
+          remoteNotes => {
+            if (remoteNotes && remoteNotes.length > 0) {
+              setTeacherNotes(prev => {
+                const map = new Map<string, TeacherNote>();
+                prev.forEach(item => map.set(item.id, item));
+                remoteNotes.forEach(item => map.set(item.id, item));
+                return Array.from(map.values()).sort((a, b) =>
+                  (b.createdAt || b.date || '').localeCompare(a.createdAt || a.date || '')
+                );
+              });
+            }
+          }
+        );
+
+        // Live real-time subscription for interventions
+        const unsubInterventions = subscribeCollection<Intervention>(
+          'interventions',
+          remoteInterventions => {
+            if (remoteInterventions && remoteInterventions.length > 0) {
+              setInterventions(prev => {
+                const map = new Map<string, Intervention>();
+                prev.forEach(item => map.set(item.id, item));
+                remoteInterventions.forEach(item => map.set(item.id, item));
+                return Array.from(map.values()).sort((a, b) =>
+                  (b.createdAt || '').localeCompare(a.createdAt || '')
+                );
+              });
+            }
+          }
+        );
+
+        // Live real-time subscription for weekly teaching reports
+        const unsubWeeklyReports = subscribeCollection<WeeklyTeachingReport>(
+          'weeklyTeachingReports',
+          remoteReports => {
+            if (remoteReports && remoteReports.length > 0) {
+              setWeeklyReports(prev => {
+                const map = new Map<string, WeeklyTeachingReport>();
+                prev.forEach(item => map.set(item.id, item));
+                remoteReports.forEach(item => map.set(item.id, item));
+                return Array.from(map.values()).sort((a, b) =>
+                  (b.generatedAt || '').localeCompare(a.generatedAt || '')
+                );
+              });
+            }
+          }
+        );
+
+        unsubs = [
+          unsubUsers,
+          unsubSessions,
+          unsubAttendance,
+          unsubParticipation,
+          unsubTeacherNotes,
+          unsubInterventions,
+          unsubWeeklyReports,
+        ];
       }
     };
 
@@ -408,6 +666,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     return () => {
       active = false;
+      unsubs.forEach(u => u());
     };
   }, []);
 
@@ -426,6 +685,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       localStorage.setItem(STORAGE_PREFIX + 'attendanceSessions', JSON.stringify(attendanceSessions));
       localStorage.setItem(STORAGE_PREFIX + 'attendanceRecords', JSON.stringify(attendanceRecords));
       localStorage.setItem(STORAGE_PREFIX + 'attendanceCorrectionLogs', JSON.stringify(attendanceCorrectionLogs));
+      localStorage.setItem(STORAGE_PREFIX + 'faceMatchAttempts', JSON.stringify(faceMatchAttempts));
       localStorage.setItem(STORAGE_PREFIX + 'assignments', JSON.stringify(assignments));
       localStorage.setItem(STORAGE_PREFIX + 'assignmentSubmissions', JSON.stringify(assignmentSubmissions));
       localStorage.setItem(STORAGE_PREFIX + 'quizzes', JSON.stringify(quizzes));
@@ -435,6 +695,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       localStorage.setItem(STORAGE_PREFIX + 'classParticipationEntries', JSON.stringify(classParticipationEntries));
       localStorage.setItem(STORAGE_PREFIX + 'participationScores', JSON.stringify(participationScores));
       localStorage.setItem(STORAGE_PREFIX + 'interventions', JSON.stringify(interventions));
+      localStorage.setItem(STORAGE_PREFIX + 'teacherNotes', JSON.stringify(teacherNotes));
+      localStorage.setItem(STORAGE_PREFIX + 'weeklyReports', JSON.stringify(weeklyReports));
       localStorage.setItem(STORAGE_PREFIX + 'notices', JSON.stringify(notices));
       localStorage.setItem(STORAGE_PREFIX + 'correctionRequests', JSON.stringify(correctionRequests));
       localStorage.setItem(STORAGE_PREFIX + 'systemSettings', JSON.stringify(systemSettings));
@@ -446,9 +708,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [
     currentUser, users, academicYears, programs, semesters, sections, subjects,
     facultyAssignments, timetableSlots, attendanceSessions, attendanceRecords,
-    attendanceCorrectionLogs, assignments, assignmentSubmissions, quizzes,
+    attendanceCorrectionLogs, faceMatchAttempts, assignments, assignmentSubmissions, quizzes,
     quizAttempts, codingTests, codingSubmissions, classParticipationEntries,
-    participationScores, interventions, notices, correctionRequests, systemSettings,
+    participationScores, interventions, teacherNotes, weeklyReports, notices, correctionRequests, systemSettings,
     courseMaterials, groupProjects,
   ]);
 
@@ -476,6 +738,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => clearInterval(timer);
   }, []);
 
+  // Bind server-observed Wi-Fi IP to any active seeded session that does not yet have a facultyNetworkIp
+  useEffect(() => {
+    const needsBinding = attendanceSessions.some(
+      s => s.active && s.wifiRestrictionEnabled && !s.facultyNetworkIp
+    );
+    if (!needsBinding) return;
+
+    let cancelled = false;
+    fetchCurrentNetworkContext()
+      .then(ctx => {
+        if (cancelled || !ctx.ip) return;
+        setAttendanceSessions(prev =>
+          prev.map(sess =>
+            sess.active && sess.wifiRestrictionEnabled && !sess.facultyNetworkIp
+              ? {
+                  ...sess,
+                  facultyNetworkIp: ctx.ip,
+                  facultyNetworkSubnet: ctx.subnet,
+                }
+              : sess
+          )
+        );
+      })
+      .catch(() => {
+        // Ignore if network context endpoint is temporarily unreachable
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [attendanceSessions]);
+
   const startAttendanceSession = (
     subjectId: string,
     sectionId: string,
@@ -484,11 +778,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     geofenceEnabled: boolean = true,
     geofenceRadius: number = 50,
     facultyLatitude?: number,
-    facultyLongitude?: number
+    facultyLongitude?: number,
+    wifiOptions?: {
+      wifiRestrictionEnabled?: boolean;
+      facultyNetworkIp?: string;
+      facultyNetworkSubnet?: string;
+      wifiNetworkLabel?: string;
+      wifiMatchMode?: 'exact_ip' | 'subnet_24';
+    }
   ): AttendanceSession => {
     const now = Date.now();
     const id = `sess-${Date.now().toString(36)}`;
     const { token } = generateDynamicQrToken(id, now);
+    const wifiRestrictionEnabled =
+      wifiOptions?.wifiRestrictionEnabled ?? (systemSettings.enforceSameWifiByDefault ?? true);
+    const wifiMatchMode =
+      wifiOptions?.wifiMatchMode ?? (systemSettings.wifiMatchMode || 'exact_ip');
+    const facultyNetworkIp = wifiOptions?.facultyNetworkIp?.trim() || undefined;
+    const facultyNetworkSubnet =
+      wifiOptions?.facultyNetworkSubnet?.trim() ||
+      (facultyNetworkIp ? getNetworkSubnet(facultyNetworkIp) : undefined);
+
     const newSession: AttendanceSession = {
       id,
       subjectId,
@@ -507,16 +817,117 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       geofenceRadius,
       facultyLatitude: facultyLatitude ?? 12.9716,
       facultyLongitude: facultyLongitude ?? 77.5946,
+      wifiRestrictionEnabled,
+      facultyNetworkIp,
+      facultyNetworkSubnet,
+      wifiNetworkLabel: wifiOptions?.wifiNetworkLabel?.trim() || `${room || 'Classroom'} Wi-Fi`,
+      wifiMatchMode,
     };
 
     setAttendanceSessions(prev => [newSession, ...prev]);
+    saveAttendanceSessionToFirestore(newSession).catch(e =>
+      console.warn('Firestore session save notice:', e?.message)
+    );
     return newSession;
   };
 
   const closeAttendanceSession = (sessionId: string) => {
+    const closedAt = Date.now();
+    let updatedSession: AttendanceSession | undefined;
     setAttendanceSessions(prev =>
-      prev.map(s => (s.id === sessionId ? { ...s, active: false, closedAt: Date.now() } : s))
+      prev.map(s => {
+        if (s.id === sessionId) {
+          updatedSession = { ...s, active: false, closedAt };
+          return updatedSession;
+        }
+        return s;
+      })
     );
+    if (updatedSession) {
+      saveAttendanceSessionToFirestore(updatedSession).catch(e =>
+        console.warn('Firestore session close notice:', e?.message)
+      );
+    }
+  };
+
+  const buildFaceAttemptKey = (studentId: string, sessionId?: string) => {
+    const scope = sessionId || `no-session-${new Date().toISOString().split('T')[0]}`;
+    return `${studentId}::${scope}`;
+  };
+
+  const getFaceMatchStatus = (studentId: string, sessionId?: string): FaceMatchLockoutStatus => {
+    const key = buildFaceAttemptKey(studentId, sessionId);
+    const recordedAttempts = faceMatchAttempts[key] ?? 0;
+    return evaluateFaceMatchLockout({
+      sessionId,
+      studentId,
+      existingRecords: attendanceRecords,
+      recordedAttempts,
+    });
+  };
+
+  const recordFaceMatchFailure = (params: {
+    student: User;
+    sessionId?: string;
+    reason?: string;
+  }): FaceMatchLockoutStatus => {
+    const { student, sessionId, reason } = params;
+    const key = buildFaceAttemptKey(student.id, sessionId);
+    const currentStatus = getFaceMatchStatus(student.id, sessionId);
+    const nextAttempts = Math.min(MAX_FACE_MATCH_ATTEMPTS, currentStatus.attemptsUsed + 1);
+
+    setFaceMatchAttempts(prev => {
+      const updated = { ...prev, [key]: Math.max(prev[key] ?? 0, nextAttempts) };
+      try {
+        localStorage.setItem(STORAGE_PREFIX + 'faceMatchAttempts', JSON.stringify(updated));
+      } catch {
+        // ignore storage quota error
+      }
+      return updated;
+    });
+
+    let createdLockRecord: AttendanceRecord | undefined = currentStatus.lockedRecord;
+    if (nextAttempts >= MAX_FACE_MATCH_ATTEMPTS && sessionId) {
+      const session = attendanceSessions.find(s => s.id === sessionId);
+      if (session && !createdLockRecord) {
+        const lockId = `rec-facelock-${session.id}-${student.id}`;
+        const alreadyHasLock = attendanceRecords.some(
+          r => r.id === lockId || (r.sessionId === session.id && r.studentId === student.id && r.faceMatchLocked)
+        );
+        if (!alreadyHasLock) {
+          const lockRecord: AttendanceRecord = {
+            id: lockId,
+            sessionId: session.id,
+            studentId: student.id,
+            subjectId: session.subjectId,
+            sectionId: session.sectionId,
+            date: session.date,
+            status: 'Absent',
+            verificationType: 'Face+QR',
+            scanTime: new Date().toLocaleTimeString(),
+            suspiciousAttempt: true,
+            faceMatchLocked: true,
+            faceMismatchAttempts: MAX_FACE_MATCH_ATTEMPTS,
+            rejectionReason:
+              reason ||
+              `Attendance locked: Face verification failed ${MAX_FACE_MATCH_ATTEMPTS} of ${MAX_FACE_MATCH_ATTEMPTS} allowed attempts.`,
+          };
+          createdLockRecord = lockRecord;
+          setAttendanceRecords(prev => (prev.some(r => r.id === lockId) ? prev : [lockRecord, ...prev]));
+          saveAttendanceRecordToFirestore(lockRecord).catch(e =>
+            console.warn('Firestore face-lock attendance save notice:', e?.message)
+          );
+        }
+      }
+    }
+
+    return {
+      attemptsUsed: nextAttempts,
+      attemptsRemaining: Math.max(0, MAX_FACE_MATCH_ATTEMPTS - nextAttempts),
+      maxAttempts: MAX_FACE_MATCH_ATTEMPTS,
+      isLocked: nextAttempts >= MAX_FACE_MATCH_ATTEMPTS,
+      lockedRecord: createdLockRecord,
+    };
   };
 
   const processStudentScan = (params: {
@@ -525,13 +936,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     scannedToken: string;
     studentLatitude?: number;
     studentLongitude?: number;
+    studentNetworkIp?: string;
+    serverWifiVerified?: boolean;
+    serverWifiReason?: string;
   }) => {
-    const { sessionId, student, scannedToken, studentLatitude, studentLongitude } = params;
+    const {
+      sessionId,
+      student,
+      scannedToken,
+      studentLatitude,
+      studentLongitude,
+      studentNetworkIp,
+      serverWifiVerified,
+      serverWifiReason,
+    } = params;
     const session = attendanceSessions.find(s => s.id === sessionId);
 
     if (!session) {
       return { success: false, message: 'Invalid or non-existent attendance session.' };
     }
+
+    const attemptKey = buildFaceAttemptKey(student.id, session.id);
+    const recordedFaceAttempts = faceMatchAttempts[attemptKey] ?? 0;
 
     const validation = validateAttendanceScan({
       session,
@@ -541,12 +967,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       currentTimeMs: Date.now(),
       studentLatitude,
       studentLongitude,
+      studentNetworkIp,
+      serverWifiVerified,
+      serverWifiReason,
+      allowedCampusWifiCidrs: systemSettings.allowedCampusWifiCidrs,
+      faceMismatchAttempts: recordedFaceAttempts,
     });
 
     if (!validation.isValid) {
-      if (validation.status === 'SUSPICIOUS' || validation.status === 'REJECTED') {
+      const alreadyHasFaceLock = attendanceRecords.some(
+        r => r.sessionId === session.id && r.studentId === student.id && r.faceMatchLocked
+      );
+      if ((validation.status === 'SUSPICIOUS' || validation.status === 'REJECTED') && !alreadyHasFaceLock) {
+        const isFaceLockRejection = Boolean(validation.reason?.includes('Face verification failed'));
         const suspiciousRecord: AttendanceRecord = {
-          id: `rec-susp-${Date.now().toString(36)}`,
+          id: isFaceLockRejection ? `rec-facelock-${session.id}-${student.id}` : `rec-susp-${Date.now().toString(36)}`,
           sessionId: session.id,
           studentId: student.id,
           subjectId: session.subjectId,
@@ -558,8 +993,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           suspiciousAttempt: true,
           rejectionReason: validation.reason,
           distanceMeters: validation.distanceMeters,
+          wifiVerified: validation.wifiVerified,
+          studentNetworkIp,
+          wifiNetworkLabel: session.wifiNetworkLabel,
+          ...(isFaceLockRejection
+            ? { faceMatchLocked: true, faceMismatchAttempts: MAX_FACE_MATCH_ATTEMPTS }
+            : {}),
         };
         setAttendanceRecords(prev => [suspiciousRecord, ...prev]);
+        if (isFaceLockRejection) {
+          saveAttendanceRecordToFirestore(suspiciousRecord).catch(e =>
+            console.warn('Firestore face-lock scan rejection save notice:', e?.message)
+          );
+        }
       }
       return { success: false, message: validation.reason || 'Verification rejected.' };
     }
@@ -578,11 +1024,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       suspiciousAttempt: false,
       distanceMeters: validation.distanceMeters,
       locationVerified: true,
+      wifiVerified: session.wifiRestrictionEnabled ? true : undefined,
+      studentNetworkIp,
+      wifiNetworkLabel: session.wifiNetworkLabel,
     };
 
     setAttendanceRecords(prev => [newRecord, ...prev]);
     saveAttendanceRecordToFirestore(newRecord).catch(e => console.warn('Firestore attendance save notice:', e?.message));
-    return { success: true, message: `Attendance recorded successfully! Distance from class: ${validation.distanceMeters !== undefined ? Math.round(validation.distanceMeters) + 'm' : 'Verified'}.`, record: newRecord };
+    const wifiSuffix = session.wifiRestrictionEnabled
+      ? ` · Same Wi-Fi verified (${session.wifiNetworkLabel || 'Classroom Wi-Fi'})`
+      : '';
+    return {
+      success: true,
+      message: `Attendance recorded successfully! Distance from class: ${validation.distanceMeters !== undefined ? Math.round(validation.distanceMeters) + 'm' : 'Verified'}${wifiSuffix}.`,
+      record: newRecord,
+    };
   };
 
   const correctAttendance = (params: {
@@ -648,10 +1104,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setAssignmentSubmissions(prev => [newSubm, ...prev]);
     }
 
-    // Persist to Cloud Firestore
-    setDoc(doc(db, 'assignmentSubmissions', newSubm.id), newSubm).catch(e => {
-      console.warn('Firestore assignment submission notice:', e?.message);
-    });
+    // Persist to Cloud Firestore when quota is available
+    if (!isFirestoreQuotaCircuitOpen()) {
+      setDoc(doc(db, 'assignmentSubmissions', newSubm.id), newSubm).catch(e => {
+        console.warn('Firestore assignment submission notice:', e?.message);
+      });
+    }
   };
 
   const gradeAssignment = (
@@ -705,12 +1163,73 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setCodingSubmissions(prev => [newSubm, ...prev]);
   };
 
-  const recordClassParticipation = (entry: Omit<ClassParticipationEntry, 'id'>) => {
+  const recordClassParticipation = (entry: Omit<ClassParticipationEntry, 'id'>): ClassParticipationEntry => {
+    const actorId = entry.facultyId || currentUser.id;
+    if (
+      currentUser.role === 'faculty' &&
+      !isTeacherAuthorizedForSection(actorId, entry.sectionId, facultyAssignments, currentUser.role)
+    ) {
+      throw new Error('You are not authorized to record participation for this class section.');
+    }
+    const nowIso = new Date().toISOString();
+    const clampedPoints = Math.max(0, Math.min(5, Number(entry.points) || 0));
+    const clampedScore =
+      entry.score !== undefined
+        ? Math.max(0, Math.min(10, Math.round(Number(entry.score) * 10) / 10))
+        : Math.round(clampedPoints * 2 * 10) / 10;
     const newEntry: ClassParticipationEntry = {
       ...entry,
-      id: `pe-${Date.now().toString(36)}`,
+      id: `pe-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      facultyId: actorId,
+      points: clampedPoints,
+      score: clampedScore,
+      level: entry.level || (clampedScore >= 7.5 ? 'High' : clampedScore >= 4.5 ? 'Moderate' : 'Low'),
+      facultyNotes: (entry.facultyNotes || '').trim(),
+      createdAt: entry.createdAt || nowIso,
+      updatedAt: nowIso,
     };
     setClassParticipationEntries(prev => [newEntry, ...prev]);
+    saveParticipationEntryToFirestore(newEntry).catch(e =>
+      console.warn('Firestore participation save notice:', e?.message)
+    );
+    return newEntry;
+  };
+
+  const updateClassParticipation = (id: string, updates: Partial<ClassParticipationEntry>) => {
+    const existing = classParticipationEntries.find(e => e.id === id);
+    if (!existing) return;
+    if (
+      currentUser.role === 'faculty' &&
+      !isTeacherAuthorizedForSection(
+        currentUser.id,
+        updates.sectionId || existing.sectionId,
+        facultyAssignments,
+        currentUser.role
+      )
+    ) {
+      throw new Error('You are not authorized to modify participation records for this class section.');
+    }
+    const updatedPoints =
+      updates.points !== undefined
+        ? Math.max(0, Math.min(5, Number(updates.points) || 0))
+        : existing.points;
+    const updatedScore =
+      updates.score !== undefined
+        ? Math.max(0, Math.min(10, Math.round(Number(updates.score) * 10) / 10))
+        : existing.score;
+    const merged: ClassParticipationEntry = {
+      ...existing,
+      ...updates,
+      points: updatedPoints,
+      score: updatedScore,
+      facultyNotes:
+        updates.facultyNotes !== undefined ? updates.facultyNotes.trim() : existing.facultyNotes,
+      updatedAt: new Date().toISOString(),
+    };
+    setClassParticipationEntries(prev => prev.map(e => (e.id === id ? merged : e)));
+    saveParticipationEntryToFirestore(merged).catch(e =>
+      console.warn('Firestore participation update notice:', e?.message)
+    );
   };
 
   const approveParticipationScore = (
@@ -765,19 +1284,119 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
   };
 
-  const createIntervention = (intv: Omit<Intervention, 'id' | 'createdAt'>) => {
+  const createIntervention = (intv: Omit<Intervention, 'id' | 'createdAt'>): Intervention => {
+    if (
+      currentUser.role === 'faculty' &&
+      !isTeacherAuthorizedForSection(currentUser.id, intv.sectionId, facultyAssignments, currentUser.role)
+    ) {
+      throw new Error('You are not authorized to create interventions for this student section.');
+    }
+    const today = new Date().toISOString().split('T')[0];
     const newIntv: Intervention = {
       ...intv,
-      id: `int-${Date.now().toString(36)}`,
-      createdAt: new Date().toISOString().split('T')[0],
+      id: `int-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      notes: intv.notes.trim(),
+      suggestedAction: intv.suggestedAction.trim(),
+      createdAt: today,
+      updatedAt: today,
     };
     setInterventions(prev => [newIntv, ...prev]);
+    saveInterventionToFirestore(newIntv).catch(e =>
+      console.warn('Firestore intervention save notice:', e?.message)
+    );
+    return newIntv;
   };
 
   const updateIntervention = (id: string, updates: Partial<Intervention>) => {
-    setInterventions(prev =>
-      prev.map(i => (i.id === id ? { ...i, ...updates, updatedAt: new Date().toISOString().split('T')[0] } : i))
+    const existing = interventions.find(i => i.id === id);
+    if (!existing) return;
+    const merged: Intervention = {
+      ...existing,
+      ...updates,
+      updatedAt: new Date().toISOString().split('T')[0],
+    };
+    setInterventions(prev => prev.map(i => (i.id === id ? merged : i)));
+    saveInterventionToFirestore(merged).catch(e =>
+      console.warn('Firestore intervention update notice:', e?.message)
     );
+  };
+
+  const addTeacherNote = async (
+    note: Omit<TeacherNote, 'id' | 'createdAt'>
+  ): Promise<TeacherNote> => {
+    const trimmed = note.content.trim();
+    if (!trimmed) {
+      throw new Error('Note content cannot be empty.');
+    }
+    if (
+      currentUser.role === 'faculty' &&
+      !isTeacherAuthorizedForSection(currentUser.id, note.sectionId, facultyAssignments, currentUser.role)
+    ) {
+      throw new Error('You are not authorized to add notes for students outside your assigned classes.');
+    }
+    const nowIso = new Date().toISOString();
+    const newNote: TeacherNote = {
+      ...note,
+      id: `tn-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      facultyId: note.facultyId || currentUser.id,
+      facultyName: note.facultyName || currentUser.name,
+      content: trimmed,
+      date: note.date || nowIso.split('T')[0],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    setTeacherNotes(prev => [newNote, ...prev]);
+    try {
+      await saveTeacherNoteToFirestore(newNote);
+    } catch (e: any) {
+      console.warn('Firestore teacher note save notice:', e?.message);
+    }
+    return newNote;
+  };
+
+  const updateTeacherNote = async (
+    id: string,
+    updates: Partial<Pick<TeacherNote, 'content' | 'category' | 'subjectId' | 'date'>>
+  ): Promise<TeacherNote | null> => {
+    const existing = teacherNotes.find(n => n.id === id);
+    if (!existing) return null;
+    if (currentUser.role === 'faculty' && existing.facultyId !== currentUser.id) {
+      throw new Error('You can only edit your own teacher notes.');
+    }
+    if (updates.content !== undefined && !updates.content.trim()) {
+      throw new Error('Note content cannot be empty.');
+    }
+    const merged: TeacherNote = {
+      ...existing,
+      ...updates,
+      content: updates.content !== undefined ? updates.content.trim() : existing.content,
+      updatedAt: new Date().toISOString(),
+    };
+    setTeacherNotes(prev => prev.map(n => (n.id === id ? merged : n)));
+    try {
+      await saveTeacherNoteToFirestore(merged);
+    } catch (e: any) {
+      console.warn('Firestore teacher note update notice:', e?.message);
+    }
+    return merged;
+  };
+
+  const saveWeeklyReport = async (
+    report: Omit<WeeklyTeachingReport, 'id' | 'generatedAt'>
+  ): Promise<WeeklyTeachingReport> => {
+    const nowIso = new Date().toISOString();
+    const newReport: WeeklyTeachingReport = {
+      ...report,
+      id: `wtr-${report.facultyId}-${report.weekStart}-${Date.now().toString(36)}`,
+      generatedAt: nowIso,
+    };
+    setWeeklyReports(prev => [newReport, ...prev]);
+    try {
+      await saveWeeklyReportToFirestore(newReport);
+    } catch (e: any) {
+      console.warn('Firestore weekly report save notice:', e?.message);
+    }
+    return newReport;
   };
 
   const createNotice = (notice: Omit<Notice, 'id' | 'createdAt'>) => {
@@ -940,6 +1559,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setAttendanceSessions(SEED_ATTENDANCE_SESSIONS);
     setAttendanceRecords(SEED_ATTENDANCE_RECORDS);
     setAttendanceCorrectionLogs(SEED_CORRECTIONS_LOG);
+    setFaceMatchAttempts({});
     setAssignments(SEED_ASSIGNMENTS);
     setAssignmentSubmissions(SEED_ASSIGNMENT_SUBMISSIONS);
     setQuizzes(SEED_QUIZZES);
@@ -949,6 +1569,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setClassParticipationEntries(SEED_PARTICIPATION_ENTRIES);
     setParticipationScores(SEED_PARTICIPATION_SCORES);
     setInterventions(SEED_INTERVENTIONS);
+    setTeacherNotes(SEED_TEACHER_NOTES);
+    setWeeklyReports([]);
     setNotices(SEED_NOTICES);
     setCorrectionRequests(SEED_CORRECTION_REQUESTS);
     setSystemSettings(DEFAULT_SYSTEM_SETTINGS);
@@ -1252,6 +1874,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (currentUser.id === userId) {
       setCurrentUser(prev => ({ ...prev, avatarUrl: photoUrl, registeredFacePhotoUrl: photoUrl }));
     }
+    if (isFirestoreQuotaCircuitOpen()) return;
     try {
       await updateDoc(doc(db, 'users', userId), {
         avatarUrl: photoUrl,
@@ -1277,11 +1900,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const matchedUser = users.find(u => {
       const idMatch = u.id && u.id.toLowerCase() === cleanId;
       const emailMatch = u.email && u.email.toLowerCase() === cleanId;
+      const personalEmailMatch = u.personalEmail && u.personalEmail.toLowerCase() === cleanId;
       const rollMatch = u.rollNumber && u.rollNumber.toLowerCase() === cleanId;
+      const employeeIdMatch = u.employeeId && u.employeeId.toLowerCase() === cleanId;
       const aliasAdmin = (cleanId === 'admin' || cleanId === 'dean') && u.role === 'admin';
-      const aliasFaculty = (cleanId === 'faculty' || cleanId === 'teacher' || cleanId === 'ramesh') && u.id === 'fac-ramesh';
+      const aliasFaculty = (cleanId === 'faculty' || cleanId === 'teacher' || cleanId === 'ramesh' || cleanId === 'fac301') && u.id === 'fac-ramesh';
       const aliasStudent = (cleanId === 'student' || cleanId === 'aarav') && u.id === 'stud-aarav';
-      return idMatch || emailMatch || rollMatch || aliasAdmin || aliasFaculty || aliasStudent;
+      return idMatch || emailMatch || personalEmailMatch || rollMatch || employeeIdMatch || aliasAdmin || aliasFaculty || aliasStudent;
     });
 
     if (!matchedUser) {
@@ -1358,6 +1983,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         attendanceSessions,
         attendanceRecords,
         attendanceCorrectionLogs,
+        faceMatchAttempts,
         assignments,
         assignmentSubmissions,
         quizzes,
@@ -1367,6 +1993,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         classParticipationEntries,
         participationScores,
         interventions,
+        teacherNotes,
+        weeklyReports,
         notices,
         correctionRequests,
         systemSettings,
@@ -1378,6 +2006,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         startAttendanceSession,
         closeAttendanceSession,
         processStudentScan,
+        getFaceMatchStatus,
+        recordFaceMatchFailure,
         correctAttendance,
         createAssignment,
         submitAssignment,
@@ -1387,10 +2017,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         createCodingTest,
         submitCodingSolution,
         recordClassParticipation,
+        updateClassParticipation,
         approveParticipationScore,
         toggleActivityNa,
         createIntervention,
         updateIntervention,
+        addTeacherNote,
+        updateTeacherNote,
+        saveWeeklyReport,
         createNotice,
         dismissNotice,
         markNoticeRead,

@@ -180,6 +180,89 @@
         "createdAt": { "type": "string", "description": "Creation timestamp" }
       },
       "required": ["title", "content"]
+    },
+    "ClassParticipationEntry": {
+      "title": "ClassParticipationEntry",
+      "description": "Classroom participation session entry recorded by faculty for a student",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique entry ID" },
+        "studentId": { "type": "string", "description": "Enrolled student ID" },
+        "sectionId": { "type": "string", "description": "Class section ID" },
+        "subjectId": { "type": "string", "description": "Course/subject ID" },
+        "facultyId": { "type": "string", "description": "Recording faculty ID" },
+        "date": { "type": "string", "description": "Class date (YYYY-MM-DD)" },
+        "category": { "type": "string", "enum": ["Question", "Answer", "Discussion", "Activity", "Poll"] },
+        "points": { "type": "number", "description": "Participation points (1-5)" },
+        "score": { "type": "number", "description": "Calculated participation score (0-10)" },
+        "level": { "type": "string", "enum": ["High", "Moderate", "Low"] },
+        "activities": { "type": "object", "description": "Tracked participation activities breakdown" },
+        "facultyNotes": { "type": "string", "description": "Optional teacher remarks" },
+        "createdAt": { "type": "string", "description": "ISO creation timestamp" },
+        "updatedAt": { "type": "string", "description": "ISO update timestamp" }
+      },
+      "required": ["studentId", "sectionId", "subjectId", "date", "points"]
+    },
+    "TeacherNote": {
+      "title": "TeacherNote",
+      "description": "Dated teacher observation or concern note associated with a student",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique note ID" },
+        "studentId": { "type": "string", "description": "Student ID" },
+        "facultyId": { "type": "string", "description": "Author faculty ID" },
+        "facultyName": { "type": "string", "description": "Author faculty display name" },
+        "sectionId": { "type": "string", "description": "Class section ID" },
+        "subjectId": { "type": "string", "description": "Optional subject ID" },
+        "category": { "type": "string", "enum": ["Observation", "Concern", "Praise", "Follow-up"] },
+        "content": { "type": "string", "description": "Teacher note content" },
+        "date": { "type": "string", "description": "Note date (YYYY-MM-DD)" },
+        "createdAt": { "type": "string", "description": "ISO creation timestamp" },
+        "updatedAt": { "type": "string", "description": "ISO update timestamp" }
+      },
+      "required": ["studentId", "facultyId", "sectionId", "content", "date"]
+    },
+    "Intervention": {
+      "title": "Intervention",
+      "description": "Faculty academic intervention record for a student",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique intervention ID" },
+        "studentId": { "type": "string", "description": "Student ID" },
+        "studentName": { "type": "string", "description": "Student full name" },
+        "facultyId": { "type": "string", "description": "Faculty ID" },
+        "subjectId": { "type": "string", "description": "Subject ID" },
+        "sectionId": { "type": "string", "description": "Section ID" },
+        "type": { "type": "string", "enum": ["Mentoring", "Remedial Resource", "Recovery Plan", "Parent Notification"] },
+        "status": { "type": "string", "enum": ["Suggested", "In Progress", "Completed"] },
+        "notes": { "type": "string", "description": "Teacher intervention remarks" },
+        "suggestedAction": { "type": "string", "description": "Action plan description" },
+        "followUpDate": { "type": "string", "description": "Scheduled follow-up date" },
+        "outcomeNotes": { "type": "string", "description": "Outcome notes" },
+        "progressAfterIntervention": { "type": "string", "description": "Observed progress after intervention" },
+        "createdAt": { "type": "string", "description": "Creation date" },
+        "updatedAt": { "type": "string", "description": "Last updated date" }
+      },
+      "required": ["studentId", "facultyId", "sectionId", "type", "status", "notes"]
+    },
+    "WeeklyTeachingReport": {
+      "title": "WeeklyTeachingReport",
+      "description": "Generated weekly teaching insights report archived by faculty",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique report ID" },
+        "facultyId": { "type": "string", "description": "Faculty ID" },
+        "facultyName": { "type": "string", "description": "Faculty display name" },
+        "weekStart": { "type": "string", "description": "Week start date (YYYY-MM-DD)" },
+        "weekEnd": { "type": "string", "description": "Week end date (YYYY-MM-DD)" },
+        "averageAttendancePercent": { "type": "number" },
+        "averageEngagementScore": { "type": "number" },
+        "averageParticipationScore": { "type": "number" },
+        "studentsRequiringAttentionCount": { "type": "number" },
+        "summary": { "type": "string" },
+        "generatedAt": { "type": "string" }
+      },
+      "required": ["facultyId", "weekStart", "weekEnd", "summary", "generatedAt"]
     }
   },
   "firestore": {
@@ -230,6 +313,22 @@
     "/studentPhotos/{uid}": {
       "schema": "StudentPhoto",
       "description": "Firestore collection storing compressed student face photo data URLs"
+    },
+    "/classParticipationEntries/{entryId}": {
+      "schema": "ClassParticipationEntry",
+      "description": "Classroom participation tracking entries recorded by faculty"
+    },
+    "/teacherNotes/{noteId}": {
+      "schema": "TeacherNote",
+      "description": "Teacher observation and follow-up notes for Student 360 profiles"
+    },
+    "/interventions/{interventionId}": {
+      "schema": "Intervention",
+      "description": "Faculty student academic intervention records and progress tracking"
+    },
+    "/weeklyTeachingReports/{reportId}": {
+      "schema": "WeeklyTeachingReport",
+      "description": "Generated weekly teaching insights reports"
     }
   }
 }

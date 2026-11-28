@@ -3,6 +3,12 @@ import { storage, db } from '../firebase/config';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { doc, setDoc, collection, addDoc } from 'firebase/firestore';
 import { compressPhoto, saveStudentPhoto } from '../services/photoService';
+import {
+  ExtractedFaceFeatures,
+  Point2D,
+  computeFacePoseMetrics,
+  extractFaceGeometryFeatures,
+} from './faceFeatureMatcher';
 
 let modelsLoaded = false;
 let loadingPromise: Promise<void> | null = null;
@@ -43,10 +49,10 @@ export async function loadFaceApiModels(): Promise<void> {
  */
 function toCompactCanvas(
   input: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement,
-  maxDim = 400
+  maxDim = 640
 ): HTMLCanvasElement {
-  const srcW = (input as HTMLVideoElement).videoWidth || (input as HTMLImageElement).naturalWidth || input.width || 400;
-  const srcH = (input as HTMLVideoElement).videoHeight || (input as HTMLImageElement).naturalHeight || input.height || 300;
+  const srcW = (input as HTMLVideoElement).videoWidth || (input as HTMLImageElement).naturalWidth || input.width || 640;
+  const srcH = (input as HTMLVideoElement).videoHeight || (input as HTMLImageElement).naturalHeight || input.height || 480;
   let w = srcW;
   let h = srcH;
   if (w > maxDim || h > maxDim) {
@@ -61,25 +67,121 @@ function toCompactCanvas(
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (ctx) {
     ctx.drawImage(input, 0, 0, w, h);
   }
   return canvas;
 }
 
+/**
+ * Produces a horizontally mirrored copy of a canvas (handles front-camera mirror orientation).
+ */
+function mirrorCanvasHorizontally(source: HTMLCanvasElement): HTMLCanvasElement {
+  const mirrored = document.createElement('canvas');
+  mirrored.width = source.width;
+  mirrored.height = source.height;
+  const ctx = mirrored.getContext('2d', { willReadFrequently: true });
+  if (ctx) {
+    ctx.translate(mirrored.width, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(source, 0, 0);
+  }
+  return mirrored;
+}
+
+/**
+ * Applies gentle percentile luminance/contrast normalization so dim or backlit images
+ * produce cleaner 68-point landmarks and 128-D descriptors without washing out highlights.
+ */
+function createContrastNormalizedCanvas(
+  source: HTMLCanvasElement
+): { canvas: HTMLCanvasElement; needsNormalization: boolean } {
+  const out = document.createElement('canvas');
+  out.width = source.width;
+  out.height = source.height;
+  const ctx = out.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return { canvas: source, needsNormalization: false };
+
+  ctx.drawImage(source, 0, 0);
+  const imageData = ctx.getImageData(0, 0, out.width, out.height);
+  const data = imageData.data;
+
+  // Build 256-bin luminance histogram
+  const hist = new Uint32Array(256);
+  const pixelCount = out.width * out.height;
+  let lumSum = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    const lum = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+    hist[lum]++;
+    lumSum += lum;
+  }
+
+  const lowTarget = Math.floor(pixelCount * 0.02);
+  const highTarget = Math.floor(pixelCount * 0.98);
+  let acc = 0;
+  let pLow = 0;
+  let pHigh = 255;
+  for (let b = 0; b < 256; b++) {
+    acc += hist[b];
+    if (acc >= lowTarget) {
+      pLow = b;
+      break;
+    }
+  }
+  acc = 0;
+  for (let b = 0; b < 256; b++) {
+    acc += hist[b];
+    if (acc >= highTarget) {
+      pHigh = b;
+      break;
+    }
+  }
+
+  const meanLum = lumSum / Math.max(1, pixelCount);
+  const dynamicRange = pHigh - pLow;
+  const needsNormalization = dynamicRange < 150 || meanLum < 85 || meanLum > 190;
+
+  if (dynamicRange < 15) {
+    return { canvas: source, needsNormalization: false };
+  }
+
+  const gain = Math.min(2.2, 235 / Math.max(1, dynamicRange));
+  const targetMean = 128;
+  const gamma = meanLum < 95 ? 0.82 : meanLum > 180 ? 1.18 : 1.0;
+
+  // Precompute LUT for speed
+  const lut = new Uint8ClampedArray(256);
+  for (let v = 0; v < 256; v++) {
+    const stretched = Math.max(0, Math.min(255, (v - pLow) * gain + 10));
+    const gammaCorrected = 255 * Math.pow(stretched / 255, gamma);
+    // Blend 70% normalized + 30% original to avoid harsh artifacts
+    lut[v] = Math.round(gammaCorrected * 0.7 + v * 0.3 + (targetMean - meanLum) * 0.08);
+  }
+
+  for (let i = 0; i < data.length; i += 4) {
+    data[i] = lut[data[i]];
+    data[i + 1] = lut[data[i + 1]];
+    data[i + 2] = lut[data[i + 2]];
+  }
+  ctx.putImageData(imageData, 0, 0);
+
+  return { canvas: out, needsNormalization };
+}
+
 export async function validateRegistrationPhoto(input: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement): Promise<{ valid: boolean; message?: string }> {
   await loadFaceApiModels();
 
-  const compactCanvas = toCompactCanvas(input, 400);
+  const compactCanvas = toCompactCanvas(input, 640);
 
+  // Prefer high-accuracy SSD MobileNet v1 for registration photo validation
   let allDetections = await faceapi
-    .detectAllFaces(compactCanvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.35 }))
+    .detectAllFaces(compactCanvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.45 }))
     .withFaceLandmarks();
 
   if (allDetections.length === 0) {
     allDetections = await faceapi
-      .detectAllFaces(compactCanvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.35 }))
+      .detectAllFaces(compactCanvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.35 }))
       .withFaceLandmarks();
   }
 
@@ -89,6 +191,12 @@ export async function validateRegistrationPhoto(input: HTMLImageElement | HTMLVi
 
   if (allDetections.length > 1) {
     return { valid: false, message: 'More than one face detected. Please ensure only your face is in the frame.' };
+  }
+
+  const faceBox = allDetections[0].detection.box;
+  const minImageSide = Math.min(compactCanvas.width, compactCanvas.height);
+  if (Math.min(faceBox.width, faceBox.height) < minImageSide * 0.12) {
+    return { valid: false, message: 'Face appears too small or far away. Please upload a closer, clear front-facing portrait.' };
   }
 
   return { valid: true };
@@ -189,33 +297,132 @@ export async function validateRegistrationPhotoWithTimeout(
   }
 }
 
+function detectionToExtractedFeatures(
+  detection: faceapi.WithFaceDescriptor<
+    faceapi.WithFaceLandmarks<{ detection: faceapi.FaceDetection }, faceapi.FaceLandmarks68>
+  >,
+  variantLabel: ExtractedFaceFeatures['variantLabel'] = 'live'
+): ExtractedFaceFeatures {
+  const landmarks68: Point2D[] = detection.landmarks.positions.map(p => ({ x: p.x, y: p.y }));
+  const detectionScore = detection.detection.score;
+  const box = detection.detection.box;
+
+  return {
+    descriptor: new Float32Array(detection.descriptor),
+    landmarks68,
+    geometry: extractFaceGeometryFeatures(landmarks68),
+    pose: computeFacePoseMetrics(landmarks68, detectionScore),
+    detectionScore,
+    box: { x: box.x, y: box.y, width: box.width, height: box.height },
+    variantLabel,
+  };
+}
+
 /**
- * Computes 128-d face descriptor from image/video element
+ * Extracts high-accuracy 128-D face embedding, 68-point facial geometry, and pose quality.
+ * Uses SSD MobileNet v1 first for tighter face localization and landmark alignment.
+ */
+export async function extractFaceFeatures(
+  input: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement,
+  options?: {
+    preferSsdMobileNet?: boolean;
+    maxDim?: number;
+    variantLabel?: ExtractedFaceFeatures['variantLabel'];
+    normalizeLightingFallback?: boolean;
+  }
+): Promise<ExtractedFaceFeatures | null> {
+  await loadFaceApiModels();
+  const preferSsd = options?.preferSsdMobileNet ?? true;
+  const variantLabel = options?.variantLabel ?? 'live';
+  const compact = toCompactCanvas(input, options?.maxDim ?? 640);
+
+  const runSsd = (canvas: HTMLCanvasElement) =>
+    faceapi
+      .detectSingleFace(canvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.45 }))
+      .withFaceLandmarks()
+      .withFaceDescriptor();
+
+  const runTiny = (canvas: HTMLCanvasElement) =>
+    faceapi
+      .detectSingleFace(canvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.35 }))
+      .withFaceLandmarks()
+      .withFaceDescriptor();
+
+  let detection = preferSsd ? await runSsd(compact) : await runTiny(compact);
+  if (!detection) {
+    detection = preferSsd ? await runTiny(compact) : await runSsd(compact);
+  }
+
+  if (!detection && options?.normalizeLightingFallback !== false) {
+    const normalized = createContrastNormalizedCanvas(compact);
+    detection = await runSsd(normalized.canvas);
+    if (!detection) {
+      detection = await runTiny(normalized.canvas);
+    }
+  }
+
+  return detection ? detectionToExtractedFeatures(detection, variantLabel) : null;
+}
+
+/**
+ * Extracts multi-view registered face feature variants (canonical, horizontally mirrored for front-camera
+ * alignment, and contrast-normalized for lighting robustness) from the student's enrolled reference photo.
+ */
+export async function extractRegisteredFaceFeatureVariants(
+  input: HTMLImageElement | HTMLCanvasElement
+): Promise<ExtractedFaceFeatures[]> {
+  await loadFaceApiModels();
+  const compact = toCompactCanvas(input, 640);
+  const variants: ExtractedFaceFeatures[] = [];
+
+  const canonical = await extractFaceFeatures(compact, {
+    preferSsdMobileNet: true,
+    maxDim: 640,
+    variantLabel: 'canonical',
+  });
+  if (canonical) {
+    variants.push(canonical);
+  }
+
+  const mirroredCanvas = mirrorCanvasHorizontally(compact);
+  const mirrored = await extractFaceFeatures(mirroredCanvas, {
+    preferSsdMobileNet: true,
+    maxDim: 640,
+    variantLabel: 'mirrored',
+    normalizeLightingFallback: false,
+  });
+  if (mirrored) {
+    variants.push(mirrored);
+  }
+
+  const { canvas: normalizedCanvas, needsNormalization } = createContrastNormalizedCanvas(compact);
+  if (needsNormalization || variants.length === 0) {
+    const normalized = await extractFaceFeatures(normalizedCanvas, {
+      preferSsdMobileNet: true,
+      maxDim: 640,
+      variantLabel: 'normalized',
+      normalizeLightingFallback: false,
+    });
+    if (normalized) {
+      variants.push(normalized);
+    }
+  }
+
+  return variants;
+}
+
+/**
+ * Computes 128-d face descriptor from image/video element using high-accuracy SSD MobileNet v1 first.
  */
 export async function computeFaceDescriptor(
   input: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement,
-  _useSsdMobileNet = true
+  useSsdMobileNet = true
 ): Promise<Float32Array | null> {
-  await loadFaceApiModels();
-  const compact = toCompactCanvas(input, 400);
-
-  // Fast path: TinyFaceDetector (~40ms)
-  const fastDetection = await faceapi
-    .detectSingleFace(compact, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.30 }))
-    .withFaceLandmarks()
-    .withFaceDescriptor();
-
-  if (fastDetection) {
-    return fastDetection.descriptor;
-  }
-
-  // Fallback path: SSD MobileNet
-  const fallbackDetection = await faceapi
-    .detectSingleFace(compact, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.30 }))
-    .withFaceLandmarks()
-    .withFaceDescriptor();
-
-  return fallbackDetection ? fallbackDetection.descriptor : null;
+  const features = await extractFaceFeatures(input, {
+    preferSsdMobileNet: useSsdMobileNet,
+    maxDim: 640,
+  });
+  return features ? features.descriptor : null;
 }
 
 /**

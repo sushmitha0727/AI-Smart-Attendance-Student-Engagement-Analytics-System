@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { RefreshCw, ShieldCheck, Clock } from 'lucide-react';
+import { RefreshCw, ShieldCheck, Clock, Wifi } from 'lucide-react';
 
 interface QrCodeViewProps {
   token: string;
@@ -10,6 +10,10 @@ interface QrCodeViewProps {
   subjectName: string;
   sectionName: string;
   room: string;
+  wifiRestrictionEnabled?: boolean;
+  wifiNetworkLabel?: string;
+  facultyNetworkIp?: string;
+  wifiMatchMode?: 'exact_ip' | 'subnet_24';
   onCloseSession?: () => void;
 }
 
@@ -22,6 +26,10 @@ export const QrCodeView: React.FC<QrCodeViewProps> = ({
   subjectName,
   sectionName,
   room,
+  wifiRestrictionEnabled,
+  wifiNetworkLabel,
+  facultyNetworkIp,
+  wifiMatchMode,
   onCloseSession,
 }) => {
   const [secondsRemainingInCycle, setSecondsRemainingInCycle] = useState(5);
@@ -111,6 +119,22 @@ export const QrCodeView: React.FC<QrCodeViewProps> = ({
           {windowTimeRemaining}
         </span>
       </div>
+
+      {/* Same Wi-Fi Lock Indicator */}
+      {wifiRestrictionEnabled && (
+        <div className="mt-2.5 flex items-center justify-between gap-2 w-full px-3 py-2 bg-emerald-50 dark:bg-emerald-950/40 rounded-lg border border-emerald-200 dark:border-emerald-800 text-xs">
+          <div className="flex items-center gap-1.5 text-emerald-800 dark:text-emerald-300 font-semibold min-w-0">
+            <Wifi className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+            <span className="truncate">
+              Same Wi-Fi Only{wifiNetworkLabel ? ` · ${wifiNetworkLabel}` : ''}
+            </span>
+          </div>
+          <span className="font-mono text-[11px] text-emerald-700 dark:text-emerald-300 shrink-0">
+            {facultyNetworkIp || 'Active'}
+            {wifiMatchMode === 'subnet_24' ? ' (/24)' : ''}
+          </span>
+        </div>
+      )}
 
       {/* Dynamic QR Display */}
       <div className="relative mt-5 p-4 bg-white rounded-xl border-2 border-indigo-100 shadow-inner">

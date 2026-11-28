@@ -8,6 +8,7 @@ import {
   AssignmentSubmission,
   AttendanceRecord,
   AttendanceSession,
+  ClassParticipationEntry,
   CodingSubmission,
   CodingTest,
   ConfidenceLevel,
@@ -24,6 +25,7 @@ import {
   Subject,
   User,
 } from '../types';
+import { verifySameWifiNetwork } from './networkVerification';
 
 export const DEFAULT_RUBRIC_WEIGHTS: ParticipationScoreRubric = {
   assignmentWeight: 1.0,
@@ -32,6 +34,62 @@ export const DEFAULT_RUBRIC_WEIGHTS: ParticipationScoreRubric = {
   discussionWeight: 1.0,
   consistencyWeight: 0.5,
 };
+
+export const MAX_FACE_MATCH_ATTEMPTS = 3;
+
+export interface FaceMatchLockoutStatus {
+  attemptsUsed: number;
+  attemptsRemaining: number;
+  maxAttempts: number;
+  isLocked: boolean;
+  lockedRecord?: AttendanceRecord;
+}
+
+/**
+ * Evaluates whether a student has exhausted their maximum allowed face-match attempts (default 3)
+ * for a given attendance session or current verification scope.
+ */
+export function evaluateFaceMatchLockout(params: {
+  sessionId?: string;
+  studentId: string;
+  existingRecords: AttendanceRecord[];
+  recordedAttempts?: number;
+  maxAttempts?: number;
+}): FaceMatchLockoutStatus {
+  const {
+    sessionId,
+    studentId,
+    existingRecords,
+    recordedAttempts = 0,
+    maxAttempts = MAX_FACE_MATCH_ATTEMPTS,
+  } = params;
+
+  const lockedRecord = sessionId
+    ? existingRecords.find(
+        r =>
+          r.sessionId === sessionId &&
+          r.studentId === studentId &&
+          r.status === 'Absent' &&
+          (r.faceMatchLocked === true || (r.faceMismatchAttempts ?? 0) >= maxAttempts)
+      )
+    : undefined;
+
+  const recordAttempts = lockedRecord
+    ? Math.max(maxAttempts, lockedRecord.faceMismatchAttempts ?? maxAttempts)
+    : 0;
+
+  const normalizedRecorded = Math.max(0, Math.floor(recordedAttempts || 0));
+  const attemptsUsed = Math.min(maxAttempts, Math.max(normalizedRecorded, recordAttempts));
+  const attemptsRemaining = Math.max(0, maxAttempts - attemptsUsed);
+
+  return {
+    attemptsUsed,
+    attemptsRemaining,
+    maxAttempts,
+    isLocked: attemptsUsed >= maxAttempts,
+    lockedRecord,
+  };
+}
 
 /**
  * Calculates attendance statistics for a given set of records.
@@ -414,13 +472,32 @@ export function validateAttendanceScan(params: {
   currentTimeMs: number;
   studentLatitude?: number;
   studentLongitude?: number;
+  studentNetworkIp?: string;
+  serverWifiVerified?: boolean;
+  serverWifiReason?: string;
+  allowedCampusWifiCidrs?: string[];
+  faceMismatchAttempts?: number;
 }): {
   isValid: boolean;
   status: 'ACCEPTED' | 'REJECTED' | 'SUSPICIOUS';
   reason?: string;
   distanceMeters?: number;
+  wifiVerified?: boolean;
 } {
-  const { session, student, scannedToken, existingRecords, currentTimeMs, studentLatitude, studentLongitude } = params;
+  const {
+    session,
+    student,
+    scannedToken,
+    existingRecords,
+    currentTimeMs,
+    studentLatitude,
+    studentLongitude,
+    studentNetworkIp,
+    serverWifiVerified,
+    serverWifiReason,
+    allowedCampusWifiCidrs,
+    faceMismatchAttempts,
+  } = params;
 
   // 1. Session active check
   if (!session.active) {
@@ -461,6 +538,21 @@ export function validateAttendanceScan(params: {
       isValid: false,
       status: 'REJECTED',
       reason: 'Attendance has already been recorded for this session.',
+    };
+  }
+
+  // 4b. Face-match 3-attempt lockout check
+  const faceLockout = evaluateFaceMatchLockout({
+    sessionId: session.id,
+    studentId: student.id,
+    existingRecords,
+    recordedAttempts: faceMismatchAttempts,
+  });
+  if (faceLockout.isLocked) {
+    return {
+      isValid: false,
+      status: 'SUSPICIOUS',
+      reason: `Attendance locked: Face verification failed ${faceLockout.attemptsUsed} of ${faceLockout.maxAttempts} allowed attempts. You can no longer mark attendance for this session.`,
     };
   }
 
@@ -505,10 +597,49 @@ export function validateAttendanceScan(params: {
     }
   }
 
+  // 7. Same Wi-Fi network check if enabled
+  let wifiVerified: boolean | undefined;
+  if (session.wifiRestrictionEnabled) {
+    if (serverWifiVerified === false) {
+      return {
+        isValid: false,
+        status: 'SUSPICIOUS',
+        reason:
+          serverWifiReason ||
+          'Same Wi-Fi network verification failed. Please connect to the classroom Wi-Fi network.',
+        distanceMeters,
+        wifiVerified: false,
+      };
+    }
+
+    const localCheck = verifySameWifiNetwork({
+      requiredEnabled: true,
+      facultyIp: session.facultyNetworkIp,
+      facultySubnet: session.facultyNetworkSubnet,
+      studentIp: studentNetworkIp,
+      matchMode: session.wifiMatchMode || 'exact_ip',
+      allowedCidrs: allowedCampusWifiCidrs,
+      wifiNetworkLabel: session.wifiNetworkLabel,
+    });
+
+    if (!localCheck.verified) {
+      return {
+        isValid: false,
+        status: 'SUSPICIOUS',
+        reason: serverWifiReason || localCheck.reason,
+        distanceMeters,
+        wifiVerified: false,
+      };
+    }
+
+    wifiVerified = true;
+  }
+
   return {
     isValid: true,
     status: 'ACCEPTED',
     distanceMeters,
+    wifiVerified,
   };
 }
 
@@ -935,4 +1066,341 @@ export function checkAndGenerateParticipationAlerts(params: {
 
   return newNotices;
 }
+
+export interface SubjectRubricBreakdown {
+  id: string;
+  studentId: string;
+  subject: Subject;
+  sectionId: string;
+  source: 'recorded' | 'computed';
+  status: ParticipationScore['status'] | 'Live Computed';
+  facultyNotes?: string;
+  lastUpdated: string;
+  provisionalScore: number;
+  approvedScore?: number;
+  assignmentScoreNormalized: number;
+  quizScoreNormalized: number;
+  codingScoreNormalized: number;
+  discussionScoreNormalized: number;
+  consistencyScoreNormalized: number;
+  naFlags: NaFlags;
+  effectiveWeights: ParticipationScoreRubric;
+  breakdown: {
+    assignment: number;
+    quiz: number;
+    coding: number;
+    discussion: number;
+    consistency: number;
+  };
+  activityCounts: {
+    assignmentsSubmitted: number;
+    assignmentsTotal: number;
+    quizzesAttempted: number;
+    quizzesTotal: number;
+    codingSubmitted: number;
+    codingTotal: number;
+    discussionEntries: number;
+    attendanceAttended: number;
+    attendanceTotal: number;
+  };
+}
+
+/**
+ * Builds a complete 5-mark Class Participation Rubric Breakdown for EVERY enrolled
+ * subject of a student, merging stored faculty-evaluated ParticipationScores with
+ * live database-computed breakdowns and structural Not Applicable weight redistribution.
+ */
+export function buildStudentSubjectRubricBreakdowns(params: {
+  student: User;
+  studentSubjects: Subject[];
+  allSubjects?: Subject[];
+  participationScores: ParticipationScore[];
+  attendanceRecords: AttendanceRecord[];
+  assignments: Assignment[];
+  assignmentSubmissions: AssignmentSubmission[];
+  quizzes: Quiz[];
+  quizAttempts: QuizAttempt[];
+  codingTests: CodingTest[];
+  codingSubmissions: CodingSubmission[];
+  classParticipationEntries: ClassParticipationEntry[];
+  baseRubric?: ParticipationScoreRubric;
+}): SubjectRubricBreakdown[] {
+  const {
+    student,
+    studentSubjects,
+    allSubjects = studentSubjects,
+    participationScores,
+    attendanceRecords,
+    assignments,
+    assignmentSubmissions,
+    quizzes,
+    quizAttempts,
+    codingTests,
+    codingSubmissions,
+    classParticipationEntries,
+    baseRubric = DEFAULT_RUBRIC_WEIGHTS,
+  } = params;
+
+  const subjectMap = new Map<string, Subject>();
+  studentSubjects.forEach(s => subjectMap.set(s.id, s));
+
+  // Also include any extra subjects that already have stored scores or student activity
+  const studentStoredScores = participationScores.filter(ps => ps.studentId === student.id);
+  const studentAttendance = attendanceRecords.filter(r => r.studentId === student.id);
+  const studentEntries = classParticipationEntries.filter(e => e.studentId === student.id);
+
+  const extraSubjectIds = new Set<string>([
+    ...studentStoredScores.map(ps => ps.subjectId),
+    ...studentAttendance.map(r => r.subjectId),
+    ...studentEntries.map(e => e.subjectId),
+  ]);
+  extraSubjectIds.forEach(subjId => {
+    if (!subjectMap.has(subjId)) {
+      const found = allSubjects.find(s => s.id === subjId);
+      if (found) subjectMap.set(found.id, found);
+    }
+  });
+
+  const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+  const todayIso = new Date().toISOString().split('T')[0];
+
+  return Array.from(subjectMap.values()).map(subject => {
+    const subjAssignments = assignments.filter(
+      a => a.subjectId === subject.id && (!student.sectionId || !a.sectionId || a.sectionId === student.sectionId)
+    );
+    const subjSubmissions = assignmentSubmissions.filter(
+      s => s.studentId === student.id && subjAssignments.some(a => a.id === s.assignmentId)
+    );
+
+    const subjQuizzes = quizzes.filter(
+      q => q.subjectId === subject.id && (!student.sectionId || !q.sectionId || q.sectionId === student.sectionId)
+    );
+    const subjQuizAttempts = quizAttempts.filter(
+      qa => qa.studentId === student.id && subjQuizzes.some(q => q.id === qa.quizId)
+    );
+
+    const subjCodingTests = codingTests.filter(
+      ct => ct.subjectId === subject.id && (!student.sectionId || !ct.sectionId || ct.sectionId === student.sectionId)
+    );
+    const subjCodingSubs = codingSubmissions.filter(
+      cs => cs.studentId === student.id && subjCodingTests.some(ct => ct.id === cs.testId)
+    );
+
+    const subjDiscussionEntries = studentEntries.filter(e => e.subjectId === subject.id);
+    const subjAttendance = studentAttendance.filter(r => r.subjectId === subject.id);
+    const subjAttended = subjAttendance.filter(
+      r => r.status === 'Present' || r.status === 'Late' || r.status === 'Excused'
+    ).length;
+
+    const activityCounts = {
+      assignmentsSubmitted: subjSubmissions.length,
+      assignmentsTotal: subjAssignments.length,
+      quizzesAttempted: subjQuizAttempts.length,
+      quizzesTotal: subjQuizzes.length,
+      codingSubmitted: subjCodingSubs.length,
+      codingTotal: subjCodingTests.length,
+      discussionEntries: subjDiscussionEntries.length,
+      attendanceAttended: subjAttended,
+      attendanceTotal: subjAttendance.length,
+    };
+
+    const existing = studentStoredScores.find(ps => ps.subjectId === subject.id);
+    if (existing) {
+      const ew = existing.effectiveWeights;
+      const na: NaFlags = existing.naFlags || {};
+      return {
+        id: existing.id,
+        studentId: student.id,
+        subject,
+        sectionId: existing.sectionId || student.sectionId || '',
+        source: 'recorded',
+        status: existing.status,
+        facultyNotes: existing.facultyNotes,
+        lastUpdated: existing.lastUpdated,
+        provisionalScore: existing.provisionalScore,
+        approvedScore: existing.approvedScore,
+        assignmentScoreNormalized: existing.assignmentScoreNormalized,
+        quizScoreNormalized: existing.quizScoreNormalized,
+        codingScoreNormalized: existing.codingScoreNormalized,
+        discussionScoreNormalized: existing.discussionScoreNormalized,
+        consistencyScoreNormalized: existing.consistencyScoreNormalized,
+        naFlags: na,
+        effectiveWeights: ew,
+        breakdown: {
+          assignment: na.assignment ? 0 : Number((existing.assignmentScoreNormalized * ew.assignmentWeight).toFixed(2)),
+          quiz: na.quiz ? 0 : Number((existing.quizScoreNormalized * ew.quizWeight).toFixed(2)),
+          coding: na.coding ? 0 : Number((existing.codingScoreNormalized * ew.codingWeight).toFixed(2)),
+          discussion: na.discussion ? 0 : Number((existing.discussionScoreNormalized * ew.discussionWeight).toFixed(2)),
+          consistency: na.consistency ? 0 : Number((existing.consistencyScoreNormalized * ew.consistencyWeight).toFixed(2)),
+        },
+        activityCounts,
+      };
+    }
+
+    const subjAllDiscussionEntries = classParticipationEntries.filter(
+      e => e.subjectId === subject.id && (!student.sectionId || !e.sectionId || e.sectionId === student.sectionId)
+    );
+
+    const hasAnyConductedSignal =
+      subjAssignments.length > 0 ||
+      subjQuizzes.length > 0 ||
+      subjCodingTests.length > 0 ||
+      subjAllDiscussionEntries.length > 0 ||
+      subjAttendance.length > 0;
+
+    // Structural N/A flags + dynamic redistribution for components not yet conducted in this subject
+    const naFlags: NaFlags = hasAnyConductedSignal
+      ? {
+          assignment: subjAssignments.length === 0,
+          quiz: !subject.hasLiveQuiz || subjQuizzes.length === 0,
+          coding: !subject.hasCodingComponent || subjCodingTests.length === 0,
+          discussion: subjAllDiscussionEntries.length === 0,
+          consistency: subjAttendance.length === 0,
+        }
+      : {
+          coding: !subject.hasCodingComponent && subjCodingTests.length === 0,
+          quiz: !subject.hasLiveQuiz && subjQuizzes.length === 0,
+        };
+
+    // Dynamically compute normalized component scores (0..1) from live records
+    let assignmentNormalized = 0;
+    if (!naFlags.assignment && subjAssignments.length > 0) {
+      const ratios = subjAssignments.map(asg => {
+        const sub = subjSubmissions.find(s => s.assignmentId === asg.id);
+        if (!sub) return 0;
+        if (typeof sub.score === 'number' && asg.totalMarks > 0) {
+          return clamp01(sub.score / asg.totalMarks);
+        }
+        const isLate = sub.submittedAt.slice(0, 10) > asg.dueDate.slice(0, 10);
+        return isLate ? 0.75 : 0.9;
+      });
+      assignmentNormalized = clamp01(ratios.reduce((a, b) => a + b, 0) / ratios.length);
+    }
+
+    let quizNormalized = 0;
+    if (!naFlags.quiz && subjQuizzes.length > 0) {
+      const ratios = subjQuizzes.map(qz => {
+        const att = subjQuizAttempts.find(a => a.quizId === qz.id);
+        if (!att) return 0;
+        const denom = att.maxScore || qz.totalMarks || 1;
+        return clamp01(att.score / denom);
+      });
+      quizNormalized = clamp01(ratios.reduce((a, b) => a + b, 0) / ratios.length);
+    }
+
+    let codingNormalized = 0;
+    if (!naFlags.coding && subjCodingTests.length > 0) {
+      const ratios = subjCodingTests.map(ct => {
+        const sub = subjCodingSubs.find(s => s.testId === ct.id);
+        if (!sub) return 0;
+        if (ct.totalMarks > 0) return clamp01(sub.score / ct.totalMarks);
+        if (sub.totalTests > 0) return clamp01(sub.passedTests / sub.totalTests);
+        return 0;
+      });
+      codingNormalized = clamp01(ratios.reduce((a, b) => a + b, 0) / ratios.length);
+    }
+
+    let discussionNormalized = 0;
+    if (!naFlags.discussion && subjDiscussionEntries.length > 0) {
+      const scores01 = subjDiscussionEntries.map(e => {
+        if (typeof e.score === 'number') return clamp01(e.score / 10);
+        return clamp01(e.points / 5);
+      });
+      discussionNormalized = clamp01(scores01.reduce((a, b) => a + b, 0) / scores01.length);
+    }
+
+    const consistencyNormalized =
+      !naFlags.consistency && subjAttendance.length > 0
+        ? clamp01(subjAttended / subjAttendance.length)
+        : 0;
+
+    const calc = calculateParticipationScore(
+      {
+        assignmentNormalized,
+        quizNormalized,
+        codingNormalized,
+        discussionNormalized,
+        consistencyNormalized,
+      },
+      naFlags,
+      baseRubric
+    );
+
+    const latestDates = [
+      ...subjAttendance.map(r => r.date.slice(0, 10)),
+      ...subjDiscussionEntries.map(e => e.date.slice(0, 10)),
+      ...subjSubmissions.map(s => s.submittedAt.slice(0, 10)),
+    ]
+      .filter(Boolean)
+      .sort();
+
+    return {
+      id: `ps-computed-${student.id}-${subject.id}`,
+      studentId: student.id,
+      subject,
+      sectionId: student.sectionId || '',
+      source: 'computed',
+      status: 'Live Computed',
+      lastUpdated: latestDates[latestDates.length - 1] || todayIso,
+      provisionalScore: calc.provisionalScore,
+      assignmentScoreNormalized: assignmentNormalized,
+      quizScoreNormalized: quizNormalized,
+      codingScoreNormalized: codingNormalized,
+      discussionScoreNormalized: discussionNormalized,
+      consistencyScoreNormalized: consistencyNormalized,
+      naFlags: calc.naFlags,
+      effectiveWeights: calc.effectiveWeights,
+      breakdown: calc.breakdown,
+      activityCounts,
+    };
+  });
+}
+
+export interface FacePortraitCrop {
+  sx: number;
+  sy: number;
+  sWidth: number;
+  sHeight: number;
+}
+
+/**
+ * Computes a clamped square portrait crop rectangle centered on a detected face box
+ * (or centered in the frame when no face box is available) so verified face captures
+ * stay framed clearly inside circular avatars.
+ */
+export function computeFacePortraitCrop(
+  frameWidth: number,
+  frameHeight: number,
+  faceBox?: { x: number; y: number; width: number; height: number } | null
+): FacePortraitCrop {
+  const safeW = Math.max(1, Math.round(frameWidth));
+  const safeH = Math.max(1, Math.round(frameHeight));
+  const maxSquare = Math.min(safeW, safeH);
+
+  if (!faceBox || faceBox.width <= 0 || faceBox.height <= 0) {
+    return {
+      sx: Math.round((safeW - maxSquare) / 2),
+      sy: Math.round((safeH - maxSquare) / 2),
+      sWidth: maxSquare,
+      sHeight: maxSquare,
+    };
+  }
+
+  const desiredSide = Math.round(Math.max(faceBox.width, faceBox.height) * 1.9);
+  const side = Math.max(Math.min(maxSquare, Math.round(Math.max(faceBox.width, faceBox.height) * 1.15)), Math.min(maxSquare, desiredSide));
+
+  const centerX = faceBox.x + faceBox.width / 2;
+  const centerY = faceBox.y + faceBox.height * 0.45;
+
+  const sx = Math.max(0, Math.min(safeW - side, Math.round(centerX - side / 2)));
+  const sy = Math.max(0, Math.min(safeH - side, Math.round(centerY - side / 2)));
+
+  return {
+    sx,
+    sy,
+    sWidth: side,
+    sHeight: side,
+  };
+}
+
 

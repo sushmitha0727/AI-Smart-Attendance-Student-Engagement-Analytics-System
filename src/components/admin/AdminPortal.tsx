@@ -23,9 +23,11 @@ import {
   Building2,
   Database,
   User as UserIcon,
+  Wifi,
 } from 'lucide-react';
 import { SettingsView } from '../common/SettingsView';
 import { calculateAttendanceStats } from '../../utils/academicCalculations';
+import { parseAllowedCidrsInput } from '../../utils/networkVerification';
 import { IdProvisioningManager } from './IdProvisioningManager';
 import { AdminDataManagement } from './AdminDataManagement';
 import {
@@ -134,6 +136,15 @@ export const AdminPortal: React.FC = () => {
   const [honorThreshold, setHonorThreshold] = useState(systemSettings.honorRollThresholdPercent);
   const [windowMins, setWindowMins] = useState(systemSettings.sessionWindowMinutes);
   const [partThreshold, setPartThreshold] = useState(systemSettings.lowParticipationThresholdPercent ?? 60);
+  const [enforceSameWifi, setEnforceSameWifi] = useState(systemSettings.enforceSameWifiByDefault ?? true);
+  const [defaultWifiMatchMode, setDefaultWifiMatchMode] = useState<'exact_ip' | 'subnet_24'>(
+    systemSettings.wifiMatchMode || 'exact_ip'
+  );
+  const [campusWifiCidrsInput, setCampusWifiCidrsInput] = useState(
+    (systemSettings.allowedCampusWifiCidrs || []).join(', ')
+  );
+  const [settingsSavedNotice, setSettingsSavedNotice] = useState<string | null>(null);
+  const [settingsCidrError, setSettingsCidrError] = useState<string | null>(null);
 
   const studentsList = users.filter(u => u.role === 'student');
   const facultyList = users.filter(u => u.role === 'faculty');
@@ -1184,16 +1195,34 @@ export const AdminPortal: React.FC = () => {
           <form
             onSubmit={e => {
               e.preventDefault();
+              setSettingsCidrError(null);
+              const parsedCidrs = parseAllowedCidrsInput(campusWifiCidrsInput);
+              if (parsedCidrs.invalid.length > 0) {
+                setSettingsCidrError(
+                  `Invalid IP/CIDR entries: ${parsedCidrs.invalid.join(', ')}. Use format like 203.0.113.0/24 or 198.51.100.14.`
+                );
+                return;
+              }
               updateSystemSettings({
                 attendanceThresholdPercent: attThreshold,
                 honorRollThresholdPercent: honorThreshold,
                 sessionWindowMinutes: windowMins,
                 lowParticipationThresholdPercent: partThreshold,
+                enforceSameWifiByDefault: enforceSameWifi,
+                wifiMatchMode: defaultWifiMatchMode,
+                allowedCampusWifiCidrs: parsedCidrs.valid,
               });
-              alert('Institution settings saved successfully!');
+              setSettingsSavedNotice('Institution thresholds and Same Wi-Fi policies saved successfully.');
+              setTimeout(() => setSettingsSavedNotice(null), 4000);
             }}
             className="space-y-4 text-xs"
           >
+            {settingsSavedNotice && (
+              <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg font-semibold">
+                {settingsSavedNotice}
+              </div>
+            )}
+
             <div>
               <label className="font-semibold text-slate-800 block mb-1">
                 Minimum Required Attendance Threshold: {attThreshold}%
@@ -1235,11 +1264,65 @@ export const AdminPortal: React.FC = () => {
                 max={30}
                 value={windowMins}
                 onChange={e => setWindowMins(Number(e.target.value))}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
               />
               <span className="text-[11px] text-slate-500">
                 Rotating dynamic QR will accept scans only for this duration after scheduled lecture start.
               </span>
+            </div>
+
+            {/* Same Wi-Fi Network Attendance Policy */}
+            <div className="p-4 bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 rounded-xl space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <label className="font-semibold text-emerald-950 dark:text-emerald-200 flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={enforceSameWifi}
+                    onChange={e => setEnforceSameWifi(e.target.checked)}
+                    className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <Wifi className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                  <span>Enforce Same Wi-Fi Network Attendance by Default</span>
+                </label>
+              </div>
+              <p className="text-[11px] text-emerald-900 dark:text-emerald-300">
+                Requires students to be connected to the same Wi-Fi network as the faculty member who launched the live attendance session.
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="font-semibold text-slate-800 dark:text-slate-200 block mb-1">
+                    Default Wi-Fi Match Policy
+                  </label>
+                  <select
+                    value={defaultWifiMatchMode}
+                    onChange={e => setDefaultWifiMatchMode(e.target.value as 'exact_ip' | 'subnet_24')}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="exact_ip">Exact Same Wi-Fi Router IP (Strict)</option>
+                    <option value="subnet_24">Same Campus /24 Subnet</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="font-semibold text-slate-800 dark:text-slate-200 block mb-1">
+                    Allowed Campus Wi-Fi IP / CIDR Ranges (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={campusWifiCidrsInput}
+                    onChange={e => setCampusWifiCidrsInput(e.target.value)}
+                    placeholder="e.g. 203.0.113.0/24, 198.51.100.14"
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 font-mono"
+                  />
+                </div>
+              </div>
+
+              {settingsCidrError && (
+                <div className="p-2.5 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 rounded-lg text-[11px]">
+                  {settingsCidrError}
+                </div>
+              )}
             </div>
 
             <div className="p-3.5 bg-amber-50/60 border border-amber-200 rounded-xl space-y-2">
