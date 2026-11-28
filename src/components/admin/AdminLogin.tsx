@@ -1,12 +1,10 @@
 import React, { useState } from 'react';
 import { auth, db } from '../../firebase/config';
-import { signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut } from 'firebase/auth';
+import { signInWithEmailAndPassword, createUserWithEmailAndPassword } from 'firebase/auth';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
-import { useApp } from '../../context/AppContext';
-import { Shield, Eye, EyeOff, HelpCircle, Sparkles } from 'lucide-react';
+import { Shield, Eye, EyeOff, HelpCircle } from 'lucide-react';
 
 export const AdminLogin: React.FC = () => {
-  const { setCurrentUser, setIsAuthenticated } = useApp();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [rememberMe, setRememberMe] = useState(true);
@@ -14,25 +12,6 @@ export const AdminLogin: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [showHelpModal, setShowHelpModal] = useState(false);
-
-  const handleInstantDemoAdmin = () => {
-    setCurrentUser({
-      id: 'admin-dean',
-      name: 'Dr. S. K. Mahajan',
-      email: 'dean.academics@smartedu.univ',
-      role: 'admin',
-      designation: 'Dean of Academic Affairs',
-      department: 'Office of Academic Administration',
-      avatarUrl: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&w=200&q=80',
-    });
-    setIsAuthenticated(true);
-  };
-
-  const handleQuickFill = () => {
-    setEmail('dean.academics@smartedu.univ');
-    setPassword('password123');
-    setError(null);
-  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -116,7 +95,7 @@ export const AdminLogin: React.FC = () => {
       } else if (err?.code === 'permission-denied') {
         setError('Could not verify your account. Contact the administrator.');
       } else {
-        setError('Network connection notice. You can also use Instant Demo Admin Access below.');
+        setError('Network connection error. Please check your connection and try again.');
       }
     } finally {
       setIsLoading(false);
@@ -178,32 +157,6 @@ export const AdminLogin: React.FC = () => {
               <p className="text-xs sm:text-sm text-slate-400">
                 Sign in with your administrative credentials
               </p>
-            </div>
-
-            {/* Quick Demo Fill Pill */}
-            <div className="bg-purple-950/40 border border-purple-800/60 rounded-xl p-3 flex items-center justify-between text-xs">
-              <div>
-                <span className="text-purple-300 font-semibold block">Demo Account</span>
-                <span className="text-slate-400 text-[11px]">Dr. S. K. Mahajan (Dean)</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleQuickFill}
-                  className="px-2.5 py-1 bg-purple-900/60 hover:bg-purple-800 text-purple-200 border border-purple-700/80 rounded-lg text-xs font-medium transition-colors cursor-pointer"
-                >
-                  Fill Form
-                </button>
-                <button
-                  type="button"
-                  onClick={handleInstantDemoAdmin}
-                  className="flex items-center gap-1 px-2.5 py-1 bg-purple-600 hover:bg-purple-500 text-white rounded-lg text-xs font-bold transition-colors cursor-pointer"
-                  title="Instant access without network delay"
-                >
-                  <Sparkles className="w-3 h-3" />
-                  <span>Instant</span>
-                </button>
-              </div>
             </div>
 
             {error && (

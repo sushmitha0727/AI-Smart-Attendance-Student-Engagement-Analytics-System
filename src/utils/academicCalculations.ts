@@ -36,6 +36,8 @@ export const DEFAULT_RUBRIC_WEIGHTS: ParticipationScoreRubric = {
 };
 
 export const MAX_FACE_MATCH_ATTEMPTS = 3;
+export const FACE_MATCH_LOCKOUT_DURATION_MINUTES = 20;
+export const FACE_MATCH_LOCKOUT_DURATION_MS = FACE_MATCH_LOCKOUT_DURATION_MINUTES * 60 * 1000;
 
 export interface FaceMatchLockoutStatus {
   attemptsUsed: number;
@@ -43,11 +45,27 @@ export interface FaceMatchLockoutStatus {
   maxAttempts: number;
   isLocked: boolean;
   lockedRecord?: AttendanceRecord;
+  lockUntilMs?: number;
+  remainingLockMs: number;
+  remainingLockMinutes: number;
+  cooldownExpired: boolean;
+  lockoutDurationMinutes: number;
+}
+
+/**
+ * Formats remaining lockout milliseconds as MMm SSs (e.g. "19m 45s").
+ */
+export function formatLockoutCountdown(remainingMs: number): string {
+  const totalSeconds = Math.ceil(Math.max(0, remainingMs) / 1000);
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${mins}m ${String(secs).padStart(2, '0')}s`;
 }
 
 /**
  * Evaluates whether a student has exhausted their maximum allowed face-match attempts (default 3)
- * for a given attendance session or current verification scope.
+ * for a given attendance session or current verification scope, enforcing a 20-minute cooldown
+ * after which attendance marking unlocks automatically.
  */
 export function evaluateFaceMatchLockout(params: {
   sessionId?: string;
@@ -55,6 +73,9 @@ export function evaluateFaceMatchLockout(params: {
   existingRecords: AttendanceRecord[];
   recordedAttempts?: number;
   maxAttempts?: number;
+  currentTimeMs?: number;
+  lockedUntilMs?: number;
+  lockoutDurationMs?: number;
 }): FaceMatchLockoutStatus {
   const {
     sessionId,
@@ -62,32 +83,106 @@ export function evaluateFaceMatchLockout(params: {
     existingRecords,
     recordedAttempts = 0,
     maxAttempts = MAX_FACE_MATCH_ATTEMPTS,
+    currentTimeMs,
+    lockedUntilMs,
+    lockoutDurationMs = FACE_MATCH_LOCKOUT_DURATION_MS,
   } = params;
 
-  const lockedRecord = sessionId
-    ? existingRecords.find(
+  const lockoutDurationMinutes = Math.round(lockoutDurationMs / 60000);
+
+  const candidateLockRecords = sessionId
+    ? existingRecords.filter(
         r =>
           r.sessionId === sessionId &&
           r.studentId === studentId &&
           r.status === 'Absent' &&
           (r.faceMatchLocked === true || (r.faceMismatchAttempts ?? 0) >= maxAttempts)
       )
-    : undefined;
+    : [];
 
-  const recordAttempts = lockedRecord
-    ? Math.max(maxAttempts, lockedRecord.faceMismatchAttempts ?? maxAttempts)
-    : 0;
+  // Choose the most recent lock record if multiple exist (e.g., locked again after a cooldown).
+  let latestLockedRecord: AttendanceRecord | undefined;
+  let latestRecordLockUntil: number | undefined;
+  for (const rec of candidateLockRecords) {
+    const recLockUntil =
+      rec.faceMatchLockUntil ??
+      (rec.faceMatchLockedAt !== undefined ? rec.faceMatchLockedAt + lockoutDurationMs : undefined);
+    if (!latestLockedRecord) {
+      latestLockedRecord = rec;
+      latestRecordLockUntil = recLockUntil;
+    } else if (recLockUntil !== undefined && (latestRecordLockUntil === undefined || recLockUntil > latestRecordLockUntil)) {
+      latestLockedRecord = rec;
+      latestRecordLockUntil = recLockUntil;
+    }
+  }
+
+  let resolvedLockUntilMs: number | undefined;
+  if (lockedUntilMs !== undefined && latestRecordLockUntil !== undefined) {
+    resolvedLockUntilMs = Math.max(lockedUntilMs, latestRecordLockUntil);
+  } else {
+    resolvedLockUntilMs = lockedUntilMs ?? latestRecordLockUntil;
+  }
 
   const normalizedRecorded = Math.max(0, Math.floor(recordedAttempts || 0));
+
+  // Case 1: We have a lock timestamp AND current time -> check if 20-minute cooldown is active or expired
+  if (resolvedLockUntilMs !== undefined && currentTimeMs !== undefined) {
+    if (currentTimeMs < resolvedLockUntilMs) {
+      const remainingLockMs = resolvedLockUntilMs - currentTimeMs;
+      return {
+        attemptsUsed: maxAttempts,
+        attemptsRemaining: 0,
+        maxAttempts,
+        isLocked: true,
+        lockedRecord: latestLockedRecord,
+        lockUntilMs: resolvedLockUntilMs,
+        remainingLockMs,
+        remainingLockMinutes: Math.max(1, Math.ceil(remainingLockMs / 60000)),
+        cooldownExpired: false,
+        lockoutDurationMinutes,
+      };
+    }
+
+    // Cooldown has expired (currentTimeMs >= resolvedLockUntilMs).
+    // If recordedAttempts still reflects the previous >=maxAttempts lock, reset cycle to 0;
+    // if a fresh post-cooldown attempt cycle is underway (< maxAttempts), preserve those counts.
+    const postCooldownAttempts =
+      normalizedRecorded >= maxAttempts ? 0 : normalizedRecorded;
+
+    return {
+      attemptsUsed: postCooldownAttempts,
+      attemptsRemaining: Math.max(0, maxAttempts - postCooldownAttempts),
+      maxAttempts,
+      isLocked: false,
+      lockedRecord: undefined,
+      lockUntilMs: undefined,
+      remainingLockMs: 0,
+      remainingLockMinutes: 0,
+      cooldownExpired: true,
+      lockoutDurationMinutes,
+    };
+  }
+
+  // Case 2: No timestamp-based cooldown expiry yet (or legacy lock record without timestamp)
+  const recordAttempts = latestLockedRecord
+    ? Math.max(maxAttempts, latestLockedRecord.faceMismatchAttempts ?? maxAttempts)
+    : 0;
+
   const attemptsUsed = Math.min(maxAttempts, Math.max(normalizedRecorded, recordAttempts));
   const attemptsRemaining = Math.max(0, maxAttempts - attemptsUsed);
+  const isLocked = attemptsUsed >= maxAttempts;
 
   return {
     attemptsUsed,
     attemptsRemaining,
     maxAttempts,
-    isLocked: attemptsUsed >= maxAttempts,
-    lockedRecord,
+    isLocked,
+    lockedRecord: isLocked ? latestLockedRecord : undefined,
+    lockUntilMs: isLocked ? resolvedLockUntilMs : undefined,
+    remainingLockMs: isLocked ? lockoutDurationMs : 0,
+    remainingLockMinutes: isLocked ? lockoutDurationMinutes : 0,
+    cooldownExpired: false,
+    lockoutDurationMinutes,
   };
 }
 
@@ -477,6 +572,7 @@ export function validateAttendanceScan(params: {
   serverWifiReason?: string;
   allowedCampusWifiCidrs?: string[];
   faceMismatchAttempts?: number;
+  faceMatchLockUntilMs?: number;
 }): {
   isValid: boolean;
   status: 'ACCEPTED' | 'REJECTED' | 'SUSPICIOUS';
@@ -497,6 +593,7 @@ export function validateAttendanceScan(params: {
     serverWifiReason,
     allowedCampusWifiCidrs,
     faceMismatchAttempts,
+    faceMatchLockUntilMs,
   } = params;
 
   // 1. Session active check
@@ -541,18 +638,24 @@ export function validateAttendanceScan(params: {
     };
   }
 
-  // 4b. Face-match 3-attempt lockout check
+  // 4b. Face-match 3-attempt lockout check (auto-unlocks after 20-minute cooldown)
   const faceLockout = evaluateFaceMatchLockout({
     sessionId: session.id,
     studentId: student.id,
     existingRecords,
     recordedAttempts: faceMismatchAttempts,
+    currentTimeMs,
+    lockedUntilMs: faceMatchLockUntilMs,
   });
   if (faceLockout.isLocked) {
+    const countdownText =
+      faceLockout.lockUntilMs !== undefined && faceLockout.remainingLockMs > 0
+        ? ` Try again in ${formatLockoutCountdown(faceLockout.remainingLockMs)} (after the ${faceLockout.lockoutDurationMinutes}-minute cooldown).`
+        : ` Attendance will unlock automatically after ${faceLockout.lockoutDurationMinutes} minutes.`;
     return {
       isValid: false,
       status: 'SUSPICIOUS',
-      reason: `Attendance locked: Face verification failed ${faceLockout.attemptsUsed} of ${faceLockout.maxAttempts} allowed attempts. You can no longer mark attendance for this session.`,
+      reason: `Attendance temporarily locked: Face verification failed ${faceLockout.attemptsUsed} of ${faceLockout.maxAttempts} allowed attempts.${countdownText}`,
     };
   }
 

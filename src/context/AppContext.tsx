@@ -64,6 +64,8 @@ import {
   validateAttendanceScan,
   checkAndGenerateParticipationAlerts,
   MAX_FACE_MATCH_ATTEMPTS,
+  FACE_MATCH_LOCKOUT_DURATION_MINUTES,
+  FACE_MATCH_LOCKOUT_DURATION_MS,
   evaluateFaceMatchLockout,
   FaceMatchLockoutStatus,
 } from '../utils/academicCalculations';
@@ -127,6 +129,7 @@ interface AppContextType {
   attendanceRecords: AttendanceRecord[];
   attendanceCorrectionLogs: AttendanceCorrectionLog[];
   faceMatchAttempts: Record<string, number>;
+  faceMatchLockouts: Record<string, number>;
 
   // Academic assessments
   assignments: Assignment[];
@@ -182,7 +185,7 @@ interface AppContextType {
     serverWifiVerified?: boolean;
     serverWifiReason?: string;
   }) => { success: boolean; message: string; record?: AttendanceRecord };
-  getFaceMatchStatus: (studentId: string, sessionId?: string) => FaceMatchLockoutStatus;
+  getFaceMatchStatus: (studentId: string, sessionId?: string, nowMs?: number) => FaceMatchLockoutStatus;
   recordFaceMatchFailure: (params: {
     student: User;
     sessionId?: string;
@@ -458,6 +461,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>(() => getMergedInitialState('attendanceRecords', SEED_ATTENDANCE_RECORDS));
   const [attendanceCorrectionLogs, setAttendanceCorrectionLogs] = useState<AttendanceCorrectionLog[]>(() => getInitialState('attendanceCorrectionLogs', SEED_CORRECTIONS_LOG));
   const [faceMatchAttempts, setFaceMatchAttempts] = useState<Record<string, number>>(() => getInitialState('faceMatchAttempts', {}));
+  const [faceMatchLockouts, setFaceMatchLockouts] = useState<Record<string, number>>(() => getInitialState('faceMatchLockouts', {}));
 
   const [assignments, setAssignments] = useState<Assignment[]>(() => getInitialState('assignments', SEED_ASSIGNMENTS));
   const [assignmentSubmissions, setAssignmentSubmissions] = useState<AssignmentSubmission[]>(() => getMergedInitialState('assignmentSubmissions', SEED_ASSIGNMENT_SUBMISSIONS));
@@ -686,6 +690,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       localStorage.setItem(STORAGE_PREFIX + 'attendanceRecords', JSON.stringify(attendanceRecords));
       localStorage.setItem(STORAGE_PREFIX + 'attendanceCorrectionLogs', JSON.stringify(attendanceCorrectionLogs));
       localStorage.setItem(STORAGE_PREFIX + 'faceMatchAttempts', JSON.stringify(faceMatchAttempts));
+      localStorage.setItem(STORAGE_PREFIX + 'faceMatchLockouts', JSON.stringify(faceMatchLockouts));
       localStorage.setItem(STORAGE_PREFIX + 'assignments', JSON.stringify(assignments));
       localStorage.setItem(STORAGE_PREFIX + 'assignmentSubmissions', JSON.stringify(assignmentSubmissions));
       localStorage.setItem(STORAGE_PREFIX + 'quizzes', JSON.stringify(quizzes));
@@ -708,7 +713,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [
     currentUser, users, academicYears, programs, semesters, sections, subjects,
     facultyAssignments, timetableSlots, attendanceSessions, attendanceRecords,
-    attendanceCorrectionLogs, faceMatchAttempts, assignments, assignmentSubmissions, quizzes,
+    attendanceCorrectionLogs, faceMatchAttempts, faceMatchLockouts, assignments, assignmentSubmissions, quizzes,
     quizAttempts, codingTests, codingSubmissions, classParticipationEntries,
     participationScores, interventions, teacherNotes, weeklyReports, notices, correctionRequests, systemSettings,
     courseMaterials, groupProjects,
@@ -855,14 +860,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return `${studentId}::${scope}`;
   };
 
-  const getFaceMatchStatus = (studentId: string, sessionId?: string): FaceMatchLockoutStatus => {
+  const getFaceMatchStatus = (
+    studentId: string,
+    sessionId?: string,
+    nowMs: number = Date.now()
+  ): FaceMatchLockoutStatus => {
     const key = buildFaceAttemptKey(studentId, sessionId);
     const recordedAttempts = faceMatchAttempts[key] ?? 0;
+    const lockedUntilMs = faceMatchLockouts[key];
     return evaluateFaceMatchLockout({
       sessionId,
       studentId,
       existingRecords: attendanceRecords,
       recordedAttempts,
+      currentTimeMs: nowMs,
+      lockedUntilMs,
     });
   };
 
@@ -872,12 +884,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     reason?: string;
   }): FaceMatchLockoutStatus => {
     const { student, sessionId, reason } = params;
+    const nowMs = Date.now();
     const key = buildFaceAttemptKey(student.id, sessionId);
-    const currentStatus = getFaceMatchStatus(student.id, sessionId);
+    const currentStatus = getFaceMatchStatus(student.id, sessionId, nowMs);
+
+    if (currentStatus.isLocked) {
+      return currentStatus;
+    }
+
     const nextAttempts = Math.min(MAX_FACE_MATCH_ATTEMPTS, currentStatus.attemptsUsed + 1);
+    const startingFreshCycle = currentStatus.cooldownExpired;
 
     setFaceMatchAttempts(prev => {
-      const updated = { ...prev, [key]: Math.max(prev[key] ?? 0, nextAttempts) };
+      const updated = {
+        ...prev,
+        [key]: startingFreshCycle ? nextAttempts : Math.max(prev[key] ?? 0, nextAttempts),
+      };
       try {
         localStorage.setItem(STORAGE_PREFIX + 'faceMatchAttempts', JSON.stringify(updated));
       } catch {
@@ -886,38 +908,64 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return updated;
     });
 
+    const reachedLock = nextAttempts >= MAX_FACE_MATCH_ATTEMPTS;
+    const nextLockUntilMs = reachedLock ? nowMs + FACE_MATCH_LOCKOUT_DURATION_MS : undefined;
+
+    if (startingFreshCycle && !reachedLock) {
+      setFaceMatchLockouts(prev => {
+        if (!(key in prev)) return prev;
+        const updated = { ...prev };
+        delete updated[key];
+        try {
+          localStorage.setItem(STORAGE_PREFIX + 'faceMatchLockouts', JSON.stringify(updated));
+        } catch {
+          // ignore storage quota error
+        }
+        return updated;
+      });
+    } else if (reachedLock && nextLockUntilMs !== undefined) {
+      setFaceMatchLockouts(prev => {
+        const updated = { ...prev, [key]: nextLockUntilMs };
+        try {
+          localStorage.setItem(STORAGE_PREFIX + 'faceMatchLockouts', JSON.stringify(updated));
+        } catch {
+          // ignore storage quota error
+        }
+        return updated;
+      });
+    }
+
     let createdLockRecord: AttendanceRecord | undefined = currentStatus.lockedRecord;
-    if (nextAttempts >= MAX_FACE_MATCH_ATTEMPTS && sessionId) {
+    if (reachedLock && sessionId && nextLockUntilMs !== undefined) {
       const session = attendanceSessions.find(s => s.id === sessionId);
       if (session && !createdLockRecord) {
-        const lockId = `rec-facelock-${session.id}-${student.id}`;
-        const alreadyHasLock = attendanceRecords.some(
-          r => r.id === lockId || (r.sessionId === session.id && r.studentId === student.id && r.faceMatchLocked)
+        const baseLockId = `rec-facelock-${session.id}-${student.id}`;
+        const idAlreadyUsed = attendanceRecords.some(r => r.id === baseLockId);
+        const lockId = idAlreadyUsed ? `${baseLockId}-${nowMs.toString(36)}` : baseLockId;
+        const lockRecord: AttendanceRecord = {
+          id: lockId,
+          sessionId: session.id,
+          studentId: student.id,
+          subjectId: session.subjectId,
+          sectionId: session.sectionId,
+          date: session.date,
+          status: 'Absent',
+          verificationType: 'Face+QR',
+          scanTime: new Date().toLocaleTimeString(),
+          suspiciousAttempt: true,
+          faceMatchLocked: true,
+          faceMismatchAttempts: MAX_FACE_MATCH_ATTEMPTS,
+          faceMatchLockedAt: nowMs,
+          faceMatchLockUntil: nextLockUntilMs,
+          rejectionReason:
+            reason ||
+            `Attendance temporarily locked for ${FACE_MATCH_LOCKOUT_DURATION_MINUTES} minutes: Face verification failed ${MAX_FACE_MATCH_ATTEMPTS} of ${MAX_FACE_MATCH_ATTEMPTS} allowed attempts.`,
+        };
+        createdLockRecord = lockRecord;
+        setAttendanceRecords(prev => (prev.some(r => r.id === lockId) ? prev : [lockRecord, ...prev]));
+        saveAttendanceRecordToFirestore(lockRecord).catch(e =>
+          console.warn('Firestore face-lock attendance save notice:', e?.message)
         );
-        if (!alreadyHasLock) {
-          const lockRecord: AttendanceRecord = {
-            id: lockId,
-            sessionId: session.id,
-            studentId: student.id,
-            subjectId: session.subjectId,
-            sectionId: session.sectionId,
-            date: session.date,
-            status: 'Absent',
-            verificationType: 'Face+QR',
-            scanTime: new Date().toLocaleTimeString(),
-            suspiciousAttempt: true,
-            faceMatchLocked: true,
-            faceMismatchAttempts: MAX_FACE_MATCH_ATTEMPTS,
-            rejectionReason:
-              reason ||
-              `Attendance locked: Face verification failed ${MAX_FACE_MATCH_ATTEMPTS} of ${MAX_FACE_MATCH_ATTEMPTS} allowed attempts.`,
-          };
-          createdLockRecord = lockRecord;
-          setAttendanceRecords(prev => (prev.some(r => r.id === lockId) ? prev : [lockRecord, ...prev]));
-          saveAttendanceRecordToFirestore(lockRecord).catch(e =>
-            console.warn('Firestore face-lock attendance save notice:', e?.message)
-          );
-        }
       }
     }
 
@@ -925,8 +973,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       attemptsUsed: nextAttempts,
       attemptsRemaining: Math.max(0, MAX_FACE_MATCH_ATTEMPTS - nextAttempts),
       maxAttempts: MAX_FACE_MATCH_ATTEMPTS,
-      isLocked: nextAttempts >= MAX_FACE_MATCH_ATTEMPTS,
+      isLocked: reachedLock,
       lockedRecord: createdLockRecord,
+      lockUntilMs: nextLockUntilMs,
+      remainingLockMs: nextLockUntilMs ? Math.max(0, nextLockUntilMs - nowMs) : 0,
+      remainingLockMinutes: nextLockUntilMs ? FACE_MATCH_LOCKOUT_DURATION_MINUTES : 0,
+      cooldownExpired: false,
+      lockoutDurationMinutes: FACE_MATCH_LOCKOUT_DURATION_MINUTES,
     };
   };
 
@@ -956,15 +1009,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, message: 'Invalid or non-existent attendance session.' };
     }
 
+    const nowMs = Date.now();
     const attemptKey = buildFaceAttemptKey(student.id, session.id);
     const recordedFaceAttempts = faceMatchAttempts[attemptKey] ?? 0;
+    const lockedUntilMs = faceMatchLockouts[attemptKey];
 
     const validation = validateAttendanceScan({
       session,
       student,
       scannedToken,
       existingRecords: attendanceRecords,
-      currentTimeMs: Date.now(),
+      currentTimeMs: nowMs,
       studentLatitude,
       studentLongitude,
       studentNetworkIp,
@@ -972,16 +1027,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       serverWifiReason,
       allowedCampusWifiCidrs: systemSettings.allowedCampusWifiCidrs,
       faceMismatchAttempts: recordedFaceAttempts,
+      faceMatchLockUntilMs: lockedUntilMs,
     });
 
     if (!validation.isValid) {
-      const alreadyHasFaceLock = attendanceRecords.some(
-        r => r.sessionId === session.id && r.studentId === student.id && r.faceMatchLocked
-      );
-      if ((validation.status === 'SUSPICIOUS' || validation.status === 'REJECTED') && !alreadyHasFaceLock) {
+      const currentFaceLockStatus = evaluateFaceMatchLockout({
+        sessionId: session.id,
+        studentId: student.id,
+        existingRecords: attendanceRecords,
+        recordedAttempts: recordedFaceAttempts,
+        currentTimeMs: nowMs,
+        lockedUntilMs,
+      });
+      const alreadyHasActiveFaceLock = Boolean(currentFaceLockStatus.lockedRecord);
+      if ((validation.status === 'SUSPICIOUS' || validation.status === 'REJECTED') && !alreadyHasActiveFaceLock) {
         const isFaceLockRejection = Boolean(validation.reason?.includes('Face verification failed'));
+        const baseLockId = `rec-facelock-${session.id}-${student.id}`;
+        const lockId = attendanceRecords.some(r => r.id === baseLockId)
+          ? `${baseLockId}-${nowMs.toString(36)}`
+          : baseLockId;
+        const effectiveLockUntil = lockedUntilMs ?? (nowMs + FACE_MATCH_LOCKOUT_DURATION_MS);
         const suspiciousRecord: AttendanceRecord = {
-          id: isFaceLockRejection ? `rec-facelock-${session.id}-${student.id}` : `rec-susp-${Date.now().toString(36)}`,
+          id: isFaceLockRejection ? lockId : `rec-susp-${nowMs.toString(36)}`,
           sessionId: session.id,
           studentId: student.id,
           subjectId: session.subjectId,
@@ -997,7 +1064,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           studentNetworkIp,
           wifiNetworkLabel: session.wifiNetworkLabel,
           ...(isFaceLockRejection
-            ? { faceMatchLocked: true, faceMismatchAttempts: MAX_FACE_MATCH_ATTEMPTS }
+            ? {
+                faceMatchLocked: true,
+                faceMismatchAttempts: MAX_FACE_MATCH_ATTEMPTS,
+                faceMatchLockedAt: nowMs,
+                faceMatchLockUntil: effectiveLockUntil,
+              }
             : {}),
         };
         setAttendanceRecords(prev => [suspiciousRecord, ...prev]);
@@ -1010,9 +1082,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, message: validation.reason || 'Verification rejected.' };
     }
 
+    // Clear any prior attempt counter / expired lockout on successful attendance mark
+    if (attemptKey in faceMatchAttempts || attemptKey in faceMatchLockouts) {
+      setFaceMatchAttempts(prev => {
+        if (!(attemptKey in prev)) return prev;
+        const updated = { ...prev };
+        delete updated[attemptKey];
+        try {
+          localStorage.setItem(STORAGE_PREFIX + 'faceMatchAttempts', JSON.stringify(updated));
+        } catch {
+          // ignore
+        }
+        return updated;
+      });
+      setFaceMatchLockouts(prev => {
+        if (!(attemptKey in prev)) return prev;
+        const updated = { ...prev };
+        delete updated[attemptKey];
+        try {
+          localStorage.setItem(STORAGE_PREFIX + 'faceMatchLockouts', JSON.stringify(updated));
+        } catch {
+          // ignore
+        }
+        return updated;
+      });
+    }
+
     // Attendance successful
     const newRecord: AttendanceRecord = {
-      id: `rec-${Date.now().toString(36)}`,
+      id: `rec-${nowMs.toString(36)}`,
       sessionId: session.id,
       studentId: student.id,
       subjectId: session.subjectId,
@@ -1560,6 +1658,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setAttendanceRecords(SEED_ATTENDANCE_RECORDS);
     setAttendanceCorrectionLogs(SEED_CORRECTIONS_LOG);
     setFaceMatchAttempts({});
+    setFaceMatchLockouts({});
     setAssignments(SEED_ASSIGNMENTS);
     setAssignmentSubmissions(SEED_ASSIGNMENT_SUBMISSIONS);
     setQuizzes(SEED_QUIZZES);
@@ -1984,6 +2083,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         attendanceRecords,
         attendanceCorrectionLogs,
         faceMatchAttempts,
+        faceMatchLockouts,
         assignments,
         assignmentSubmissions,
         quizzes,

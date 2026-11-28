@@ -13,47 +13,6 @@ import {
   HelpCircle,
   KeyRound,
 } from 'lucide-react';
-import { Role } from '../../types';
-
-interface DemoAccountPreset {
-  role: Role;
-  label: string;
-  sublabel: string;
-  identifier: string;
-  password: string;
-  avatarUrl: string;
-  name: string;
-}
-
-const DEMO_PRESETS: DemoAccountPreset[] = [
-  {
-    role: 'admin',
-    label: 'Institution Admin',
-    sublabel: 'Dean of Academic Affairs',
-    identifier: 'dean.academics@smartedu.univ',
-    password: 'password123',
-    avatarUrl: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&w=200&q=80',
-    name: 'Dr. S. K. Mahajan',
-  },
-  {
-    role: 'faculty',
-    label: 'Course Faculty',
-    sublabel: 'Associate Professor (CSE)',
-    identifier: 'ramesh.kumar@univ.edu',
-    password: 'password123',
-    avatarUrl: 'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?auto=format&fit=crop&w=200&q=80',
-    name: 'Dr. Ramesh Kumar',
-  },
-  {
-    role: 'student',
-    label: 'Enrolled Student',
-    sublabel: 'Roll No: 2024CS01 (Semester 3)',
-    identifier: '2024CS01',
-    password: 'password123',
-    avatarUrl: 'https://images.unsplash.com/photo-1539571696357-5a69c17a67c6?auto=format&fit=crop&w=200&q=80',
-    name: 'Aarav Sharma',
-  },
-];
 
 export const LoginPage: React.FC = () => {
   const { login } = useApp();
@@ -64,25 +23,6 @@ export const LoginPage: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [showHelpModal, setShowHelpModal] = useState(false);
-  const [activePresetRole, setActivePresetRole] = useState<Role | null>(null);
-
-  const handlePresetSelect = (preset: DemoAccountPreset, autoSubmit: boolean = false) => {
-    setIdentifier(preset.identifier);
-    setPassword(preset.password);
-    setActivePresetRole(preset.role);
-    setError(null);
-
-    if (autoSubmit) {
-      setIsLoading(true);
-      setTimeout(() => {
-        const result = login(preset.identifier, preset.password, rememberMe);
-        setIsLoading(false);
-        if (!result.success) {
-          setError(result.message || 'Login failed.');
-        }
-      }, 350);
-    }
-  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -160,43 +100,6 @@ export const LoginPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Role Quick Selector */}
-            <div className="bg-slate-50 p-1 rounded-xl border border-slate-200 flex text-xs font-semibold">
-              <button
-                type="button"
-                onClick={() => handlePresetSelect(DEMO_PRESETS[0], false)}
-                className={`flex-1 py-1.5 px-2 rounded-lg transition-all text-center cursor-pointer ${
-                  activePresetRole === 'admin'
-                    ? 'bg-white text-purple-700 shadow-xs font-bold'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Admin
-              </button>
-              <button
-                type="button"
-                onClick={() => handlePresetSelect(DEMO_PRESETS[1], false)}
-                className={`flex-1 py-1.5 px-2 rounded-lg transition-all text-center cursor-pointer ${
-                  activePresetRole === 'faculty'
-                    ? 'bg-white text-blue-700 shadow-xs font-bold'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Faculty
-              </button>
-              <button
-                type="button"
-                onClick={() => handlePresetSelect(DEMO_PRESETS[2], false)}
-                className={`flex-1 py-1.5 px-2 rounded-lg transition-all text-center cursor-pointer ${
-                  activePresetRole === 'student'
-                    ? 'bg-white text-emerald-700 shadow-xs font-bold'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Student
-              </button>
-            </div>
-
             {/* Error Message */}
             {error && (
               <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg flex items-start gap-2.5 text-xs text-rose-800 animate-fadeIn">
@@ -220,10 +123,7 @@ export const LoginPage: React.FC = () => {
                     type="text"
                     required
                     value={identifier}
-                    onChange={(e) => {
-                      setIdentifier(e.target.value);
-                      setActivePresetRole(null);
-                    }}
+                    onChange={(e) => setIdentifier(e.target.value)}
                     placeholder="e.g. 2024CS01, ramesh.kumar@univ.edu, or admin"
                     className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-slate-900 placeholder:text-slate-400 transition-all"
                   />
@@ -277,7 +177,7 @@ export const LoginPage: React.FC = () => {
                   />
                   <span className="text-xs text-slate-600">Remember this workstation</span>
                 </label>
-                <span className="text-[11px] text-slate-400 font-mono">Demo: password123</span>
+                <span className="text-[11px] text-slate-400 font-mono">Institutional Auth</span>
               </div>
 
               {/* Submit Button */}
@@ -299,51 +199,6 @@ export const LoginPage: React.FC = () => {
                 )}
               </button>
             </form>
-
-            {/* Quick One-Click Demo Logins */}
-            <div className="pt-4 border-t border-slate-200">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block mb-2.5 text-center">
-                Instant One-Click Demo Access
-              </span>
-              <div className="space-y-2">
-                {DEMO_PRESETS.map((preset) => (
-                  <button
-                    key={preset.role}
-                    type="button"
-                    onClick={() => handlePresetSelect(preset, true)}
-                    className="w-full flex items-center justify-between p-2.5 bg-slate-50 hover:bg-blue-50/70 border border-slate-200 hover:border-blue-300 rounded-xl transition-all cursor-pointer group text-left"
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <img
-                        src={preset.avatarUrl}
-                        alt={preset.name}
-                        className="w-8 h-8 rounded-full object-cover ring-1 ring-slate-200"
-                      />
-                      <div>
-                        <div className="text-xs font-semibold text-slate-900 group-hover:text-blue-700 flex items-center gap-1.5">
-                          <span>{preset.name}</span>
-                          <span
-                            className={`text-[9px] font-bold uppercase px-1.5 py-0.2 rounded ${
-                              preset.role === 'admin'
-                                ? 'bg-purple-100 text-purple-700'
-                                : preset.role === 'faculty'
-                                ? 'bg-blue-100 text-blue-700'
-                                : 'bg-emerald-100 text-emerald-700'
-                            }`}
-                          >
-                            {preset.role}
-                          </span>
-                        </div>
-                        <div className="text-[11px] text-slate-500">{preset.sublabel}</div>
-                      </div>
-                    </div>
-                    <span className="text-xs font-semibold text-blue-600 opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-0.5">
-                      Enter &rarr;
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
             {/* Institutional IAM Account Policy Callout */}
             <div className="pt-3 border-t border-slate-100 text-center space-y-1">
               <div className="text-xs text-slate-500">
@@ -399,7 +254,7 @@ export const LoginPage: React.FC = () => {
                 Individual students and faculty cannot self-register. Only verified <strong>Institute Administrators</strong> can create User IDs, generate Roll Numbers, and provision credentials.
               </div>
               <p>
-                <strong>Students:</strong> Your User ID is your Institute Roll Number (e.g. <span className="font-mono text-slate-800 bg-slate-100 px-1 py-0.5 rounded">2024CS01</span>). Default demo password is <span className="font-mono text-slate-800 bg-slate-100 px-1 py-0.5 rounded">password123</span>.
+                <strong>Students:</strong> Your User ID is your Institute Roll Number (e.g. <span className="font-mono text-slate-800 bg-slate-100 px-1 py-0.5 rounded">2024CS01</span>). Use the password issued by Academic Administration.
               </p>
               <p>
                 <strong>Faculty & Staff:</strong> Sign in with your official university email (e.g. <span className="font-mono text-slate-800 bg-slate-100 px-1 py-0.5 rounded">ramesh.kumar@univ.edu</span>) or Faculty Code.

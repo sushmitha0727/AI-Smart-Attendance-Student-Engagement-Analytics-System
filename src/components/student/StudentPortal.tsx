@@ -9,6 +9,8 @@ import {
   buildStudentSubjectRubricBreakdowns,
   computeFacePortraitCrop,
   MAX_FACE_MATCH_ATTEMPTS,
+  FACE_MATCH_LOCKOUT_DURATION_MINUTES,
+  formatLockoutCountdown,
 } from '../../utils/academicCalculations';
 import {
   CheckCircle2,
@@ -420,7 +422,20 @@ export const StudentPortal: React.FC = () => {
   );
 
   const primaryActiveSessionId = activeSectionSessions[0]?.id;
-  const faceMatchStatus = getFaceMatchStatus(currentUser.id, primaryActiveSessionId);
+  const [lockoutTickMs, setLockoutTickMs] = useState<number>(() => Date.now());
+  const faceMatchStatus = getFaceMatchStatus(currentUser.id, primaryActiveSessionId, lockoutTickMs);
+  const anyActiveSessionLocked =
+    faceMatchStatus.isLocked ||
+    activeSectionSessions.some(s => getFaceMatchStatus(currentUser.id, s.id, lockoutTickMs).isLocked);
+
+  useEffect(() => {
+    if (!anyActiveSessionLocked) return;
+    setLockoutTickMs(Date.now());
+    const interval = setInterval(() => {
+      setLockoutTickMs(Date.now());
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [anyActiveSessionLocked]);
 
   const checkActiveSessionsWifi = async () => {
     setWifiChecking(true);
@@ -1067,7 +1082,7 @@ export const StudentPortal: React.FC = () => {
         recordFaceMatchFailure({
           student: currentUser,
           sessionId: primaryActiveSessionId,
-          reason: `Attendance locked: Face verification failed ${MAX_FACE_MATCH_ATTEMPTS} of ${MAX_FACE_MATCH_ATTEMPTS} allowed attempts (no clear frontal face detected).`,
+          reason: `Attendance temporarily locked for ${FACE_MATCH_LOCKOUT_DURATION_MINUTES} minutes: Face verification failed ${MAX_FACE_MATCH_ATTEMPTS} of ${MAX_FACE_MATCH_ATTEMPTS} allowed attempts (no clear frontal face detected).`,
         });
         return;
       }
@@ -1080,7 +1095,7 @@ export const StudentPortal: React.FC = () => {
         recordFaceMatchFailure({
           student: currentUser,
           sessionId: primaryActiveSessionId,
-          reason: `Attendance locked: Face did not match registered photo after ${MAX_FACE_MATCH_ATTEMPTS} of ${MAX_FACE_MATCH_ATTEMPTS} allowed attempts (${comparison.reason}).`,
+          reason: `Attendance temporarily locked for ${FACE_MATCH_LOCKOUT_DURATION_MINUTES} minutes: Face did not match registered photo after ${MAX_FACE_MATCH_ATTEMPTS} of ${MAX_FACE_MATCH_ATTEMPTS} allowed attempts (${comparison.reason}).`,
         });
       }
     } catch (err: any) {
@@ -1320,7 +1335,7 @@ export const StudentPortal: React.FC = () => {
                 )}
                 <span>
                   {faceMatchStatus.isLocked
-                    ? `Attendance Locked (${faceMatchStatus.attemptsUsed}/${faceMatchStatus.maxAttempts})`
+                    ? `Locked (${formatLockoutCountdown(faceMatchStatus.remainingLockMs)})`
                     : 'Verify & Scan Attendance'}
                 </span>
               </button>
@@ -1618,7 +1633,7 @@ export const StudentPortal: React.FC = () => {
                     );
                   })()}
 
-                  {/* Face Verification Attempts / 3-Attempt Lockout Banner */}
+                  {/* Face Verification Attempts / 20-Minute Cooldown Lockout Banner */}
                   {faceMatchStatus.isLocked ? (
                     <div
                       data-testid="student-face-lockout-banner"
@@ -1628,17 +1643,21 @@ export const StudentPortal: React.FC = () => {
                         <div className="w-9 h-9 rounded-lg bg-rose-600 text-white flex items-center justify-center shrink-0">
                           <Lock className="w-4 h-4" />
                         </div>
-                        <div className="space-y-1 min-w-0">
+                        <div className="space-y-1.5 min-w-0">
                           <div className="flex flex-wrap items-center gap-2">
                             <h4 className="text-xs sm:text-sm font-bold text-rose-900 dark:text-rose-100">
-                              Attendance Locked — {faceMatchStatus.attemptsUsed} of {faceMatchStatus.maxAttempts} Face Match Attempts Used
+                              Attendance Temporarily Locked — {faceMatchStatus.attemptsUsed} of {faceMatchStatus.maxAttempts} Attempts Used
                             </h4>
-                            <span className="px-2 py-0.5 text-[10px] font-bold font-mono uppercase rounded bg-rose-600 text-white">
-                              0 Attempts Left
+                            <span
+                              data-testid="student-face-lockout-countdown"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold font-mono uppercase rounded bg-rose-600 text-white"
+                            >
+                              <Clock className="w-3 h-3" />
+                              Unlocks in {formatLockoutCountdown(faceMatchStatus.remainingLockMs)}
                             </span>
                           </div>
                           <p className="text-xs text-rose-800 dark:text-rose-200 leading-relaxed">
-                            Your face did not match your registered photo after {faceMatchStatus.maxAttempts} attempts. You can no longer mark attendance for this session. Contact your instructor or submit a teacher-assisted review request.
+                            Your face did not match your registered photo after {faceMatchStatus.maxAttempts} attempts. Attendance marking unlocks automatically after {faceMatchStatus.lockoutDurationMinutes} minutes ({formatLockoutCountdown(faceMatchStatus.remainingLockMs)} remaining), or you can submit a teacher-assisted review request.
                           </p>
                         </div>
                       </div>
@@ -1661,7 +1680,22 @@ export const StudentPortal: React.FC = () => {
                           Face Verification Warning: {faceMatchStatus.attemptsUsed} of {faceMatchStatus.maxAttempts} attempts failed · {faceMatchStatus.attemptsRemaining} {faceMatchStatus.attemptsRemaining === 1 ? 'attempt' : 'attempts'} remaining
                         </div>
                         <p className="text-[11px] text-amber-800 dark:text-amber-200">
-                          After {faceMatchStatus.maxAttempts} failed face matches, attendance marking is locked for this session.
+                          After {faceMatchStatus.maxAttempts} failed face matches, attendance marking is temporarily locked for {FACE_MATCH_LOCKOUT_DURATION_MINUTES} minutes.
+                        </p>
+                      </div>
+                    </div>
+                  ) : faceMatchStatus.cooldownExpired ? (
+                    <div
+                      data-testid="student-face-cooldown-unlocked"
+                      className="p-3.5 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-950 dark:text-emerald-100 flex items-start gap-2.5 text-xs"
+                    >
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                      <div className="space-y-0.5">
+                        <div className="font-bold">
+                          {faceMatchStatus.lockoutDurationMinutes}-Minute Cooldown Completed — Verification Reset
+                        </div>
+                        <p className="text-[11px] text-emerald-800 dark:text-emerald-200">
+                          Your temporary lock has expired. You have {faceMatchStatus.attemptsRemaining} of {faceMatchStatus.maxAttempts} attempts available to mark attendance now.
                         </p>
                       </div>
                     </div>
@@ -1703,7 +1737,7 @@ export const StudentPortal: React.FC = () => {
                         className="w-full py-3 min-h-[46px] px-4 bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 dark:disabled:bg-slate-700 disabled:text-slate-600 dark:disabled:text-slate-400 text-white text-xs sm:text-sm font-semibold rounded-xl cursor-pointer disabled:cursor-not-allowed transition-colors"
                       >
                         {isLockedOut
-                          ? `Attendance Locked (0 of ${faceMatchStatus.maxAttempts} Face Attempts Left)`
+                          ? `Attendance Locked · Unlocks in ${formatLockoutCountdown(faceMatchStatus.remainingLockMs)}`
                           : isBlockedByWifi
                           ? 'Connect to Same Classroom Wi-Fi to Proceed'
                           : 'Proceed to Liveness Challenge →'}
@@ -1902,7 +1936,7 @@ export const StudentPortal: React.FC = () => {
                           <>
                             <Lock className="w-3.5 h-3.5" />
                             <span>
-                              {faceMatchStatus.attemptsUsed} of {faceMatchStatus.maxAttempts} attempts used · Attendance Locked
+                              {faceMatchStatus.attemptsUsed} of {faceMatchStatus.maxAttempts} attempts used · Locked for {formatLockoutCountdown(faceMatchStatus.remainingLockMs)}
                             </span>
                           </>
                         ) : (
@@ -1936,7 +1970,7 @@ export const StudentPortal: React.FC = () => {
                       ) : (
                         <div className="p-4 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 rounded-xl space-y-3 max-w-md mx-auto">
                           <p className="text-xs font-semibold text-rose-900 dark:text-rose-200 leading-relaxed">
-                            Maximum {faceMatchStatus.maxAttempts} face verification attempts reached. You can no longer mark attendance for this session.
+                            Maximum {faceMatchStatus.maxAttempts} face verification attempts reached. You can mark attendance again after {faceMatchStatus.lockoutDurationMinutes} minutes ({formatLockoutCountdown(faceMatchStatus.remainingLockMs)} remaining).
                           </p>
                           <button
                             type="button"
@@ -2009,7 +2043,7 @@ export const StudentPortal: React.FC = () => {
                         const isAllotted = studentSubjects.some(sub => sub.id === sess.subjectId);
                         const wifiVerdict = wifiStatusBySession[sess.id];
                         const wifiBlocked = Boolean(sess.wifiRestrictionEnabled && wifiVerdict && !wifiVerdict.verified);
-                        const sessFaceLock = getFaceMatchStatus(currentUser.id, sess.id);
+                        const sessFaceLock = getFaceMatchStatus(currentUser.id, sess.id, lockoutTickMs);
                         const isSubmitting = submittingScanSessionId === sess.id;
 
                         return (
@@ -2020,7 +2054,7 @@ export const StudentPortal: React.FC = () => {
                               {sessFaceLock.isLocked && (
                                 <div className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
                                   <Lock className="w-3 h-3" />
-                                  Attendance Locked ({sessFaceLock.attemptsUsed}/{sessFaceLock.maxAttempts} Face Mismatch)
+                                  Locked ({sessFaceLock.attemptsUsed}/{sessFaceLock.maxAttempts}) · Unlocks in {formatLockoutCountdown(sessFaceLock.remainingLockMs)}
                                 </div>
                               )}
                               {sess.wifiRestrictionEnabled && (
@@ -2045,7 +2079,7 @@ export const StudentPortal: React.FC = () => {
                                 if (sessFaceLock.isLocked) {
                                   setScanResult({
                                     success: false,
-                                    message: `Attendance locked: Face verification failed ${sessFaceLock.attemptsUsed} of ${sessFaceLock.maxAttempts} allowed attempts. You can no longer mark attendance for this session.`,
+                                    message: `Attendance temporarily locked: Face verification failed ${sessFaceLock.attemptsUsed} of ${sessFaceLock.maxAttempts} allowed attempts. You can mark attendance again in ${formatLockoutCountdown(sessFaceLock.remainingLockMs)}.`,
                                   });
                                   setScanStep('result');
                                   return;

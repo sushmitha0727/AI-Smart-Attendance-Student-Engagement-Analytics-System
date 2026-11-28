@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useApp } from '../../context/AppContext';
-import { GraduationCap, Eye, EyeOff, HelpCircle, Sparkles } from 'lucide-react';
+import { GraduationCap, Eye, EyeOff, HelpCircle } from 'lucide-react';
 
 export const StudentLogin: React.FC = () => {
   const { login } = useApp();
@@ -11,23 +11,6 @@ export const StudentLogin: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [showHelpModal, setShowHelpModal] = useState(false);
-
-  const handleQuickFill = () => {
-    setIdentifier('2024CS01');
-    setPassword('password123');
-    setError(null);
-  };
-
-  const handleInstantDemoStudent = () => {
-    setIsLoading(true);
-    setTimeout(() => {
-      const res = login('2024CS01', 'password123', true, 'student');
-      setIsLoading(false);
-      if (!res.success) {
-        setError(res.message || 'Could not sign into demo student account.');
-      }
-    }, 200);
-  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -102,73 +85,6 @@ export const StudentLogin: React.FC = () => {
               </p>
             </div>
 
-            {/* Quick Demo Fill Pills */}
-            <div className="space-y-2.5">
-              <div className="bg-emerald-50/80 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 rounded-xl p-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs">
-                <div className="min-w-0">
-                  <span className="text-emerald-900 dark:text-emerald-300 font-semibold block">Top Performer</span>
-                  <span className="text-slate-600 dark:text-slate-400 text-[11px] block truncate">Aarav Sharma (2024CS01)</span>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={handleQuickFill}
-                    className="px-3 py-1.5 min-h-[34px] bg-white dark:bg-slate-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700 rounded-lg text-[11px] font-medium cursor-pointer"
-                  >
-                    Fill
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleInstantDemoStudent}
-                    className="flex items-center gap-1 px-3 py-1.5 min-h-[34px] bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-[11px] font-bold cursor-pointer"
-                  >
-                    <Sparkles className="w-3 h-3" />
-                    <span>Instant</span>
-                  </button>
-                </div>
-              </div>
-
-              <div className="bg-rose-50/80 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 rounded-xl p-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs">
-                <div className="min-w-0">
-                  <span className="text-rose-900 dark:text-rose-300 font-semibold flex flex-wrap items-center gap-1">
-                    <span>Critical Alert Student</span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-200 dark:bg-rose-900 text-rose-900 dark:text-rose-200 font-bold font-mono">48.2%</span>
-                  </span>
-                  <span className="text-slate-600 dark:text-slate-400 text-[11px] block truncate">Priya Patel (2024CS02) · Below 60%</span>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIdentifier('2024CS02');
-                      setPassword('password123');
-                      setError(null);
-                    }}
-                    className="px-3 py-1.5 min-h-[34px] bg-white dark:bg-slate-800 hover:bg-rose-100 dark:hover:bg-rose-900/50 text-rose-800 dark:text-rose-300 border border-rose-300 dark:border-rose-700 rounded-lg text-[11px] font-medium cursor-pointer"
-                  >
-                    Fill
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsLoading(true);
-                      setTimeout(() => {
-                        const res = login('2024CS02', 'password123', true, 'student');
-                        setIsLoading(false);
-                        if (!res.success) {
-                          setError(res.message || 'Could not sign in.');
-                        }
-                      }, 200);
-                    }}
-                    className="flex items-center gap-1 px-3 py-1.5 min-h-[34px] bg-rose-700 hover:bg-rose-800 text-white rounded-lg text-[11px] font-bold cursor-pointer"
-                  >
-                    <Sparkles className="w-3 h-3" />
-                    <span>Instant</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-
             {error && (
               <div className="p-3 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-xs rounded-xl">
                 {error}
@@ -226,8 +142,8 @@ export const StudentLogin: React.FC = () => {
                   />
                   <span>Remember this device</span>
                 </label>
-                <span className="text-[10px] text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 px-2 py-0.5 rounded font-medium border border-emerald-200 dark:border-emerald-800 self-start sm:self-auto" title="Demo – not production biometric verification">
-                  Demo – not production biometric verification
+                <span className="text-slate-400 dark:text-slate-500 font-mono text-[11px] self-start sm:self-auto">
+                  Secure Student Access
                 </span>
               </div>
 
@@ -276,7 +192,7 @@ export const StudentLogin: React.FC = () => {
       )}
 
       <footer className="bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 py-4 px-4 text-center text-xs text-slate-500 dark:text-slate-400">
-        <p>Student Portal · Attendly AI · Demo – not production biometric verification</p>
+        <p>Student Portal · Attendly AI · Academic Session 2025–2026</p>
       </footer>
     </div>
   );

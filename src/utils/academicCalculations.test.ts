@@ -16,9 +16,22 @@ import {
   buildStudentSubjectRubricBreakdowns,
   computeFacePortraitCrop,
   MAX_FACE_MATCH_ATTEMPTS,
+  FACE_MATCH_LOCKOUT_DURATION_MINUTES,
+  FACE_MATCH_LOCKOUT_DURATION_MS,
+  formatLockoutCountdown,
   evaluateFaceMatchLockout,
 } from './academicCalculations';
 import { AttendanceRecord, AttendanceSession, ParticipationScore, User, Subject, CodingTest, Quiz, Assignment } from '../types';
+import {
+  SEED_USERS,
+  SEED_ATTENDANCE_RECORDS,
+  SEED_ASSIGNMENT_SUBMISSIONS,
+  SEED_QUIZ_ATTEMPTS,
+  SEED_CODING_SUBMISSIONS,
+  SEED_PARTICIPATION_ENTRIES,
+  SEED_PARTICIPATION_SCORES,
+  SEED_GROUP_PROJECTS,
+} from '../data/seedData';
 
 test('calculateAttendanceStats calculates correct percentages', () => {
   const records: AttendanceRecord[] = [
@@ -804,8 +817,203 @@ test('validateAttendanceScan blocks attendance after 3 failed face-match attempt
   });
   assert.equal(blockedByRecord.isValid, false);
   assert.equal(blockedByRecord.status, 'SUSPICIOUS');
-  assert.match(blockedByRecord.reason || '', /Attendance locked/);
+  assert.match(blockedByRecord.reason || '', /Attendance (temporarily )?locked/);
 });
+
+test('evaluateFaceMatchLockout and validateAttendanceScan automatically unlock after 20 minutes', () => {
+  assert.equal(FACE_MATCH_LOCKOUT_DURATION_MINUTES, 20);
+  assert.equal(FACE_MATCH_LOCKOUT_DURATION_MS, 20 * 60 * 1000);
+  assert.equal(formatLockoutCountdown(20 * 60 * 1000), '20m 00s');
+  assert.equal(formatLockoutCountdown(65 * 1000), '1m 05s');
+  assert.equal(formatLockoutCountdown(1), '0m 01s');
+  assert.equal(formatLockoutCountdown(0), '0m 00s');
+
+  const lockedAt = 1_700_000_000_000;
+  const lockUntil = lockedAt + FACE_MATCH_LOCKOUT_DURATION_MS;
+
+  const lockRecordWithTimestamp: AttendanceRecord = {
+    id: 'rec-facelock-sess-cooldown-stud-1',
+    sessionId: 'sess-cooldown',
+    studentId: 'stud-1',
+    subjectId: 'sub-java',
+    sectionId: 'sec-2a',
+    date: '2026-11-01',
+    status: 'Absent',
+    verificationType: 'Face+QR',
+    suspiciousAttempt: true,
+    faceMatchLocked: true,
+    faceMismatchAttempts: 3,
+    faceMatchLockedAt: lockedAt,
+    faceMatchLockUntil: lockUntil,
+  };
+
+  // At +19m 59s -> STILL LOCKED
+  const beforeExpiry = evaluateFaceMatchLockout({
+    sessionId: 'sess-cooldown',
+    studentId: 'stud-1',
+    existingRecords: [lockRecordWithTimestamp],
+    recordedAttempts: 3,
+    currentTimeMs: lockUntil - 1000,
+    lockedUntilMs: lockUntil,
+  });
+  assert.equal(beforeExpiry.isLocked, true);
+  assert.equal(beforeExpiry.remainingLockMs, 1000);
+  assert.equal(beforeExpiry.remainingLockMinutes, 1);
+  assert.equal(beforeExpiry.cooldownExpired, false);
+  assert.equal(beforeExpiry.attemptsRemaining, 0);
+
+  // At exact +20m 00s -> UNLOCKED, attempts reset to 0 (3 remaining)
+  const atExpiry = evaluateFaceMatchLockout({
+    sessionId: 'sess-cooldown',
+    studentId: 'stud-1',
+    existingRecords: [lockRecordWithTimestamp],
+    recordedAttempts: 3,
+    currentTimeMs: lockUntil,
+    lockedUntilMs: lockUntil,
+  });
+  assert.equal(atExpiry.isLocked, false);
+  assert.equal(atExpiry.cooldownExpired, true);
+  assert.equal(atExpiry.attemptsUsed, 0);
+  assert.equal(atExpiry.attemptsRemaining, 3);
+  assert.equal(atExpiry.remainingLockMs, 0);
+
+  // Post-cooldown 1st failed attempt does NOT immediately re-lock even with old lock record present
+  const postCooldownAttempt1 = evaluateFaceMatchLockout({
+    sessionId: 'sess-cooldown',
+    studentId: 'stud-1',
+    existingRecords: [lockRecordWithTimestamp],
+    recordedAttempts: 1,
+    currentTimeMs: lockUntil + 5000,
+  });
+  assert.equal(postCooldownAttempt1.isLocked, false);
+  assert.equal(postCooldownAttempt1.attemptsUsed, 1);
+  assert.equal(postCooldownAttempt1.attemptsRemaining, 2);
+
+  // If locked a second time later, newer lock record supersedes expired one
+  const secondLockAt = lockUntil + 60_000;
+  const secondLockUntil = secondLockAt + FACE_MATCH_LOCKOUT_DURATION_MS;
+  const secondLockRecord: AttendanceRecord = {
+    ...lockRecordWithTimestamp,
+    id: 'rec-facelock-sess-cooldown-stud-1-second',
+    faceMatchLockedAt: secondLockAt,
+    faceMatchLockUntil: secondLockUntil,
+  };
+  const relocked = evaluateFaceMatchLockout({
+    sessionId: 'sess-cooldown',
+    studentId: 'stud-1',
+    existingRecords: [lockRecordWithTimestamp, secondLockRecord],
+    recordedAttempts: 3,
+    currentTimeMs: secondLockAt + 10_000,
+    lockedUntilMs: secondLockUntil,
+  });
+  assert.equal(relocked.isLocked, true);
+  assert.equal(relocked.lockUntilMs, secondLockUntil);
+  assert.equal(relocked.lockedRecord?.id, secondLockRecord.id);
+
+  // validateAttendanceScan blocks before 20 minutes and allows marking attendance at +20 minutes
+  const sessionStart = lockedAt - 60_000;
+  const session: AttendanceSession = {
+    id: 'sess-cooldown',
+    subjectId: 'sub-java',
+    sectionId: 'sec-2a',
+    facultyId: 'fac-ramesh',
+    date: '2026-11-01',
+    period: 1,
+    room: 'Lab 402',
+    scheduledStartTime: '09:00',
+    sessionStartedAt: sessionStart,
+    windowMinutes: 45,
+    active: true,
+    currentQrToken: 'QR-INIT',
+    qrGeneratedAt: lockedAt,
+    wifiRestrictionEnabled: true,
+    facultyNetworkIp: '203.0.113.10',
+    facultyNetworkSubnet: '203.0.113.0/24',
+    wifiNetworkLabel: 'Lab 402 Wi-Fi',
+    wifiMatchMode: 'exact_ip',
+  };
+  const student: User = {
+    id: 'stud-1',
+    name: 'Aarav Sharma',
+    email: 'aarav@student.univ.edu',
+    role: 'student',
+    avatarUrl: 'https://images.unsplash.com/photo-1?w=100',
+    sectionId: 'sec-2a',
+  };
+
+  const scanAt19m = validateAttendanceScan({
+    session,
+    student,
+    scannedToken: generateDynamicQrToken(session.id, lockUntil - 60_000).token,
+    existingRecords: [lockRecordWithTimestamp],
+    currentTimeMs: lockUntil - 60_000,
+    studentNetworkIp: '203.0.113.10',
+    serverWifiVerified: true,
+    faceMismatchAttempts: 3,
+    faceMatchLockUntilMs: lockUntil,
+  });
+  assert.equal(scanAt19m.isValid, false);
+  assert.equal(scanAt19m.status, 'SUSPICIOUS');
+  assert.match(scanAt19m.reason || '', /1m 00s/);
+
+  const scanAfter20m = validateAttendanceScan({
+    session,
+    student,
+    scannedToken: generateDynamicQrToken(session.id, lockUntil + 1000).token,
+    existingRecords: [lockRecordWithTimestamp],
+    currentTimeMs: lockUntil + 1000,
+    studentNetworkIp: '203.0.113.10',
+    serverWifiVerified: true,
+    faceMismatchAttempts: 3,
+    faceMatchLockUntilMs: lockUntil,
+  });
+  assert.equal(scanAfter20m.isValid, true);
+  assert.equal(scanAfter20m.status, 'ACCEPTED');
+});
+
+test('Chennaiah Abhinath, Venkata Sai Krishna, Nikhil, and Sushmitha are enrolled in Priya Patel class with complete profile and academic data', () => {
+  const priya = SEED_USERS.find(u => u.id === 'stud-priya');
+  assert.ok(priya, 'Priya Patel seed profile must exist');
+
+  const expectedStudents = [
+    { id: 'stud-cs13', name: 'Chennaiah Abhinath', rollNumber: '2024CS13' },
+    { id: 'stud-cs14', name: 'Venkata Sai Krishna', rollNumber: '2024CS14' },
+    { id: 'stud-cs15', name: 'Nikhil', rollNumber: '2024CS15' },
+    { id: 'stud-cs16', name: 'Sushmitha', rollNumber: '2024CS16' },
+  ];
+
+  for (const exp of expectedStudents) {
+    const user = SEED_USERS.find(u => u.id === exp.id);
+    assert.ok(user, `Missing student ${exp.name}`);
+    assert.equal(user.name, exp.name);
+    assert.equal(user.rollNumber, exp.rollNumber);
+    assert.equal(user.password, 'password123');
+    assert.equal(user.role, 'student');
+    assert.equal(user.sectionId, priya.sectionId);
+    assert.equal(user.programId, priya.programId);
+    assert.equal(user.semesterId, priya.semesterId);
+    assert.equal(user.faceConsentGiven, true);
+    assert.ok(user.personalEmail && user.phoneNumber && user.alternatePhone);
+    assert.ok(user.currentAddress && user.permanentAddress);
+    assert.ok(user.githubUrl && user.linkedinUrl);
+    assert.ok(user.dateOfBirth && user.gender && user.bloodGroup);
+    assert.ok(user.fatherName && user.motherName && user.emergencyContact);
+    assert.ok(user.registeredFacePhotoUrl);
+
+    assert.ok(SEED_ATTENDANCE_RECORDS.some(r => r.studentId === exp.id), `${exp.name} has attendance records`);
+    assert.ok(SEED_ASSIGNMENT_SUBMISSIONS.some(s => s.studentId === exp.id), `${exp.name} has assignment submissions`);
+    assert.ok(SEED_QUIZ_ATTEMPTS.some(q => q.studentId === exp.id), `${exp.name} has quiz attempts`);
+    assert.ok(SEED_PARTICIPATION_ENTRIES.some(e => e.studentId === exp.id), `${exp.name} has participation entries`);
+    assert.ok(SEED_PARTICIPATION_SCORES.some(p => p.studentId === exp.id), `${exp.name} has participation scores`);
+    assert.ok(SEED_GROUP_PROJECTS.some(gp => gp.members.includes(exp.name)), `${exp.name} is in a group project`);
+  }
+
+  assert.ok(SEED_CODING_SUBMISSIONS.some(c => c.studentId === 'stud-cs13'));
+  assert.ok(SEED_CODING_SUBMISSIONS.some(c => c.studentId === 'stud-cs14'));
+  assert.ok(SEED_CODING_SUBMISSIONS.some(c => c.studentId === 'stud-cs16'));
+});
+
+
 
 
 

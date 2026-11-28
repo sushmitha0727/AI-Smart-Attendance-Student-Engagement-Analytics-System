@@ -159,6 +159,8 @@ export interface AttendanceRecord {
   wifiNetworkLabel?: string;
   faceMatchLocked?: boolean;
   faceMismatchAttempts?: number;
+  faceMatchLockedAt?: number;
+  faceMatchLockUntil?: number;
 }
 
 export interface AttendanceCorrectionLog {

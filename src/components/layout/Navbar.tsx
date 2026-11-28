@@ -180,7 +180,7 @@ export const Navbar: React.FC = () => {
           <div className="bg-white rounded-xl shadow-xl border border-slate-200 w-full max-w-lg overflow-hidden">
             <div className="p-4 border-b border-slate-100 flex items-center justify-between">
               <div>
-                <h3 className="font-semibold text-slate-900 text-base">Select Portal & Demo Account</h3>
+                <h3 className="font-semibold text-slate-900 text-base">Select Portal & Account</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
                   Switch between Admin, Faculty, and Student accounts to test role-specific workflows.
                 </p>
